@@ -1,0 +1,29 @@
+[package]
+name = "ardoise-ai"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.90"
+publish = false
+description = "The AI plugin of Ardoise: Claude Code in a panel"
+license = "MIT"
+
+[[bin]]
+name = "ai-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.17.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust-i18n = "3"
+vt100 = "0.18.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = true

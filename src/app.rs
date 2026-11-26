@@ -1,0 +1,966 @@
+//! The plugin at work: the conversation with `claude`, what the user does,
+//! and what follows from what it says. Cheap to clone, for the threads.
+//!
+//! The state is never held locked while the editor is asked something nor
+//! while `claude` or `git` run.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use ardoise_plugin::protocol::UiEvent;
+use ardoise_plugin::ui::ScreenInput;
+use ardoise_plugin::Host;
+use rust_i18n::t;
+use serde_json::{json, Value};
+
+use crate::changes::{self, Before, Change};
+use crate::chat::{Chat, Effect, Entry};
+use crate::claude::history;
+use crate::claude::process::{Claude, Said};
+use crate::claude::protocol::{self, Event, Mode, ToolUse};
+use crate::state::{Running, State};
+use crate::{statusline, ui};
+
+pub const PANEL: &str = "chat";
+/// While an answer is written, the panel is drawn again at most this often.
+const FRAME: Duration = Duration::from_millis(100);
+/// The pieces of a past conversation read back.
+const PAST: usize = 300;
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub state: Arc<Mutex<State>>,
+    pub host: Host,
+    /// Something to draw at the next frame.
+    stale: Arc<AtomicBool>,
+    /// Numbers the runs of the status line: only the last one is kept.
+    statuses: Arc<AtomicU64>,
+}
+
+impl Ctx {
+    pub fn new(host: Host) -> Self {
+        Ctx {
+            state: Arc::default(),
+            host,
+            stale: Arc::default(),
+            statuses: Arc::default(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn draw(&self) {
+        self.stale.store(false, Ordering::Relaxed);
+        let state = self.lock();
+        if state.shown {
+            self.host.render(PANEL, ui::panel(&state));
+        }
+    }
+
+    pub fn tick(&self) {
+        let ctx = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(FRAME);
+            if ctx.stale.load(Ordering::Relaxed) {
+                ctx.draw();
+            }
+        });
+    }
+
+    fn confirm(&self, question: impl Into<String>) -> bool {
+        self.host.confirm(question).unwrap_or(false)
+    }
+
+    // ── The lists ─────────────────────────────────────────────────────
+
+    /// Lists the conversations of the account again, in the background.
+    pub fn reload_sessions(&self) {
+        let wanted = {
+            let state = self.lock();
+            state.account().map(|a| {
+                let folder = (!state.every_folder)
+                    .then(|| state.folder().map(Path::to_path_buf))
+                    .flatten();
+                (a.dir.clone(), folder)
+            })
+        };
+        let Some((config, folder)) = wanted else {
+            return;
+        };
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            let sessions = history::list(&config, folder.as_deref());
+            {
+                let mut state = ctx.lock();
+                // Another account was picked meanwhile.
+                if state.account().is_none_or(|a| a.dir != config) {
+                    return;
+                }
+                state.sessions = sessions;
+            }
+            ctx.draw();
+        });
+    }
+
+    // ── The status line ───────────────────────────────────────────────
+
+    /// Runs the status line of the account again, in the background.
+    pub fn refresh_status(&self) {
+        let wanted = {
+            let state = self.lock();
+            let account = state.account().cloned();
+            account.and_then(|account| {
+                let command = account.status_line(&state.home)?;
+                let folder = state.folder()?.to_path_buf();
+                let mut limits = state.limits.get(&account.name).cloned().unwrap_or_default();
+                if limits == Default::default() {
+                    let kept = std::fs::read_to_string(account.dir.join("widget-usage.json"));
+                    limits = statusline::kept_limits(&kept.unwrap_or_default(), now());
+                }
+                let input = statusline::input(&state.chat, &limits, &folder);
+                Some((account, command, folder, input))
+            })
+        };
+        let asked = self.statuses.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some((account, command, folder, input)) = wanted else {
+            let mut state = self.lock();
+            state.status = None;
+            state.status_printed.clear();
+            return;
+        };
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            let printed = statusline::run(&account, &command, &folder, &input);
+            if ctx.statuses.load(Ordering::SeqCst) != asked {
+                return;
+            }
+            match printed {
+                Ok(printed) => {
+                    ctx.lock().status_printed = printed;
+                    ctx.show_status();
+                }
+                Err(e) => ctx.host.log(format!("status line: {e}")),
+            }
+        });
+    }
+
+    fn show_status(&self) {
+        {
+            let mut state = self.lock();
+            let cols = if state.status_cols == 0 {
+                56
+            } else {
+                state.status_cols
+            };
+            state.status = (!state.status_printed.trim().is_empty())
+                .then(|| statusline::screen(&state.status_printed, cols));
+        }
+        self.draw();
+    }
+
+    // ── The conversation ──────────────────────────────────────────────
+
+    /// Leaves the conversation: another one begins, with nothing of it.
+    pub fn reset(&self) {
+        let (old, marked) = {
+            let mut state = self.lock();
+            state.generation += 1;
+            let old = state.running.take();
+            let marked: Vec<PathBuf> = state.changes.files.keys().cloned().collect();
+            state.changes = Default::default();
+            state.held.clear();
+            state.chat = Chat::default();
+            state.loading = false;
+            (old, marked)
+        };
+        // Outside of the lock: ending `claude` takes a moment.
+        drop(old);
+        for path in marked {
+            self.host.clear_base(path);
+        }
+    }
+
+    /// The folder of the next conversations. One begun stays in its folder:
+    /// another begins in the one picked.
+    fn pick_folder(&self, folder: PathBuf) {
+        let (same, begun) = {
+            let state = self.lock();
+            (
+                state.folder() == Some(folder.as_path()),
+                state.chat.session.is_some() || !state.chat.entries.is_empty(),
+            )
+        };
+        if same {
+            self.draw();
+            return;
+        }
+        if begun {
+            if !self.confirm(t!("ai.confirm_folder", folder = folder.display())) {
+                self.draw();
+                return;
+            }
+            self.reset();
+        }
+        self.lock().chosen = Some(folder);
+        self.draw();
+        self.reload_sessions();
+        self.refresh_status();
+    }
+
+    /// Whether the conversation may be left (a turn running is stopped).
+    fn may_leave(&self) -> bool {
+        !self.lock().chat.busy || self.confirm(t!("ai.confirm_leave"))
+    }
+
+    pub fn new_conversation(&self) {
+        if !self.may_leave() {
+            self.draw();
+            return;
+        }
+        self.reset();
+        self.draw();
+        self.reload_sessions();
+        self.refresh_status();
+    }
+
+    /// Takes a past conversation up again: read now, continued at the next
+    /// message.
+    fn resume(&self, session: history::Session) {
+        self.reset();
+        let generation = {
+            let mut state = self.lock();
+            state.chat.session = Some(session.id.clone());
+            state.chat.folder = Some(session.folder.clone());
+            state.loading = true;
+            state.generation
+        };
+        self.draw();
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            let past = history::transcript(&session.file, PAST);
+            {
+                let mut state = ctx.lock();
+                if state.generation != generation {
+                    return;
+                }
+                state.loading = false;
+                match past {
+                    Ok(past) => state.chat.restore(past),
+                    Err(e) => state.chat.entries.push(Entry::Error(e)),
+                }
+            }
+            ctx.draw();
+            ctx.refresh_status();
+        });
+    }
+
+    /// Claude Code runs the settings and the hooks of a folder without
+    /// asking when it is driven: the user says first they trust it.
+    fn trusts(&self, folder: &Path) -> bool {
+        if self.lock().trusted.contains(folder) {
+            return true;
+        }
+        if !self.confirm(t!("ai.confirm_trust", folder = folder.display())) {
+            return false;
+        }
+        let mut state = self.lock();
+        state.trusted.insert(folder.to_path_buf());
+        state.save();
+        true
+    }
+
+    /// The `claude` of the conversation, started if it isn't.
+    fn claude(&self) -> Result<Arc<Claude>, String> {
+        let (account, folder, mode, resume, generation) = {
+            let mut state = self.lock();
+            if let Some(running) = &state.running {
+                return Ok(running.claude.clone());
+            }
+            let account = state.account().cloned().ok_or("no account")?;
+            let folder = state.folder().ok_or("no folder")?.to_path_buf();
+            state.generation += 1;
+            (
+                account,
+                folder,
+                state.mode,
+                state.chat.session.clone(),
+                state.generation,
+            )
+        };
+        let ctx = self.clone();
+        let arguments = protocol::arguments(mode, resume.as_deref());
+        let claude = Arc::new(Claude::start(&account, &folder, &arguments, move |said| {
+            ctx.heard(generation, said);
+        })?);
+        claude.send(&protocol::control("init", json!({"subtype": "initialize"})))?;
+        let mut state = self.lock();
+        state.chat.folder = Some(folder);
+        state.running = Some(Running {
+            claude: claude.clone(),
+            started: mode,
+        });
+        Ok(claude)
+    }
+
+    pub fn send(&self, message: &str) {
+        let message = message.trim();
+        let folder = {
+            let mut state = self.lock();
+            if message.is_empty() || state.chat.busy || state.loading {
+                state.draft = message.to_string();
+                return;
+            }
+            state.folder().map(Path::to_path_buf)
+        };
+        let Some(folder) = folder else { return };
+        if !self.trusts(&folder) {
+            self.lock().draft = message.to_string();
+            self.draw();
+            return;
+        }
+        let started = self.claude();
+        let claude = match started {
+            Ok(claude) => claude,
+            Err(e) => {
+                let mut state = self.lock();
+                state.draft = message.to_string();
+                state.chat.entries.push(Entry::Error(e));
+                drop(state);
+                self.draw();
+                return;
+            }
+        };
+        {
+            let mut state = self.lock();
+            state.since = Some(SystemTime::now());
+            state.held.clear();
+            state.chat.user(message);
+            state.draft.clear();
+        }
+        if let Err(e) = claude.send(&protocol::user_message(message)) {
+            self.lock().chat.ended(&t!("ai.gone"), Some(e));
+        }
+        self.draw();
+    }
+
+    fn control(&self, request: Value) {
+        let (claude, number) = {
+            let mut state = self.lock();
+            state.requests += 1;
+            (
+                state.running.as_ref().map(|r| r.claude.clone()),
+                state.requests,
+            )
+        };
+        if let Some(claude) = claude {
+            let _ = claude.send(&protocol::control(&format!("ardoise-{number}"), request));
+        }
+    }
+
+    pub fn stop(&self) {
+        if self.lock().chat.busy {
+            self.control(json!({"subtype": "interrupt"}));
+        }
+    }
+
+    /// The user picked a mode.
+    fn set_mode(&self, mode: Mode) {
+        let (old, restart, busy) = {
+            let state = self.lock();
+            let restart = state
+                .running
+                .as_ref()
+                .is_some_and(|r| (r.started == Mode::Bypass) != (mode == Mode::Bypass));
+            (state.mode, restart, state.chat.busy)
+        };
+        if mode == old {
+            return;
+        }
+        if restart && busy {
+            self.host.error(t!("ai.stop_first"));
+            self.draw();
+            return;
+        }
+        if mode == Mode::Bypass && !self.confirm(t!("ai.confirm_bypass")) {
+            self.draw();
+            return;
+        }
+        let ended = {
+            let mut state = self.lock();
+            state.mode = mode;
+            state.save();
+            if restart {
+                // The next message takes the conversation up again.
+                state.generation += 1;
+                state.running.take()
+            } else {
+                None
+            }
+        };
+        drop(ended);
+        if !restart {
+            self.control(json!({"subtype": "set_permission_mode", "mode": mode.name()}));
+        }
+        self.draw();
+    }
+
+    // ── What claude says ──────────────────────────────────────────────
+
+    fn heard(&self, generation: u64, said: Said) {
+        match said {
+            Said::Ended(errors) => {
+                let old = {
+                    let mut state = self.lock();
+                    if state.generation != generation {
+                        return;
+                    }
+                    // Ended on its own: while it worked, that is a failure.
+                    let why = state.chat.busy.then(|| {
+                        if errors.is_empty() {
+                            t!("ai.stopped_alone").into_owned()
+                        } else {
+                            errors
+                        }
+                    });
+                    state.chat.ended(&t!("ai.gone"), why);
+                    state.running.take()
+                };
+                drop(old);
+                self.draw();
+            }
+            Said::Event(Event::Unknown(id)) => {
+                let claude = self.lock().running.as_ref().map(|r| r.claude.clone());
+                if let Some(claude) = claude {
+                    let _ = claude.send(&protocol::unsupported(&id));
+                }
+            }
+            Said::Event(event) => {
+                // Read now, before they are written (when the plugin hears
+                // of a command before it runs).
+                if let Event::Said { tools, .. } = &event {
+                    self.hold(tools);
+                }
+                let piece = matches!(event, Event::Delta(_));
+                let effects = {
+                    let mut state = self.lock();
+                    if state.generation != generation {
+                        return;
+                    }
+                    state.chat.apply(event, &t!("ai.gone"))
+                };
+                if piece {
+                    self.stale.store(true, Ordering::Relaxed);
+                } else {
+                    self.draw();
+                }
+                for effect in effects {
+                    self.follow_up(generation, effect);
+                }
+            }
+        }
+    }
+
+    fn follow_up(&self, generation: u64, effect: Effect) {
+        match effect {
+            Effect::ToolDone { tool, data } => {
+                if changes::writes(&tool.name) {
+                    let change = {
+                        let mut state = self.lock();
+                        // What it wrote is said: not looked for again.
+                        state.since = Some(SystemTime::now());
+                        state.changes.tool_done(&tool, &data)
+                    };
+                    if let Some(change) = change {
+                        self.show_change(&change);
+                    }
+                }
+            }
+            Effect::CommandEnded(id) => self.look_for_changes(generation, &id),
+            Effect::Waiting => {
+                let shown = self.lock().shown;
+                if !shown {
+                    self.host.show_panel(PANEL);
+                }
+                self.host.notify(t!("ai.waiting_for_you"));
+            }
+            Effect::Limits(limits) => {
+                {
+                    let mut state = self.lock();
+                    if let Some(name) = state.account().map(|a| a.name.clone()) {
+                        state.limits.insert(name, limits);
+                        if let Ok(json) = serde_json::to_string(&state.limits) {
+                            let _ = std::fs::write(state.data_dir.join("limits.json"), json);
+                        }
+                    }
+                }
+                self.refresh_status();
+            }
+            Effect::ModeChanged(mode) => {
+                self.lock().mode = mode;
+                self.draw();
+            }
+            Effect::TurnEnded => {
+                self.reload_sessions();
+                self.refresh_status();
+            }
+        }
+    }
+
+    /// Keeps what the files named by the commands hold.
+    fn hold(&self, tools: &[ToolUse]) {
+        let (folder, home) = {
+            let state = self.lock();
+            (state.folder().map(Path::to_path_buf), state.home.clone())
+        };
+        let Some(folder) = folder else { return };
+        for tool in tools.iter().filter(|t| t.name == "Bash") {
+            let command = tool.input["command"].as_str().unwrap_or_default();
+            let held = changes::snapshot(changes::named(command, &folder, &home));
+            self.lock().held.insert(tool.id.clone(), held);
+        }
+    }
+
+    /// What a command changed.
+    fn look_for_changes(&self, generation: u64, id: &str) {
+        let (folder, since, held) = {
+            let mut state = self.lock();
+            (
+                state.folder().map(Path::to_path_buf),
+                state.since,
+                state.held.remove(id).unwrap_or_default(),
+            )
+        };
+        let (Some(folder), Some(since)) = (folder, since) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let written = changes::written_since(&folder, since);
+        let found: Vec<Change> = {
+            let mut state = self.lock();
+            if state.generation != generation {
+                return;
+            }
+            state.since = Some(now);
+            state.changes.command_done(held, written)
+        };
+        if found.is_empty() {
+            return;
+        }
+        self.draw();
+        // A command may write many files: the first ones are shown, those it
+        // named first. The last opened stays in front: the first of them.
+        for change in found.iter().take(3).rev() {
+            self.show_change(change);
+        }
+    }
+
+    /// Marks what changed in a file, and opens it if the user follows.
+    fn show_change(&self, change: &Change) {
+        if !changes::openable(&change.path) {
+            return;
+        }
+        let (before, follow) = {
+            let state = self.lock();
+            (state.changes.files.get(&change.path).cloned(), state.follow)
+        };
+        match before {
+            Some(Before::Text(text)) => self.host.set_base(&change.path, Some(text)),
+            Some(Before::New) => self.host.set_base(&change.path, None),
+            _ => {}
+        }
+        if follow {
+            if let Err(e) = self.host.open_file(&change.path, Some(change.line)) {
+                self.host.log(format!("open: {}", e.message));
+            }
+        }
+        self.draw();
+    }
+
+    // ── What the user does ────────────────────────────────────────────
+
+    /// An answer to a permission, a question or a plan.
+    fn answer(&self, id: &str, verb: &str, rest: &[&str], value: Option<&str>) {
+        let number = |i: usize| rest.get(i).and_then(|n| n.parse::<usize>().ok());
+        // `then`: a mode to ask Claude for once it has the answer.
+        let (message, claude, then) = {
+            let mut state = self.lock();
+            let claude = state.running.as_ref().map(|r| r.claude.clone());
+            let mut new_mode = None;
+            let mut shown_mode = None;
+            // Only what still waits is answered, and only the very one.
+            let Some(Entry::Ask {
+                request,
+                answers,
+                why,
+                answer,
+            }) = state.chat.entries.iter_mut().find(
+                |e| matches!(e, Entry::Ask { request, answer: None, .. } if request.id == id),
+            )
+            else {
+                return;
+            };
+            let message = match verb {
+                "why" => {
+                    *why = value.unwrap_or_default().to_string();
+                    None
+                }
+                "pick" => {
+                    if let (Some(q), Some(o)) = (number(0), number(1)) {
+                        let multi = request.input["questions"][q]["multiSelect"] == true;
+                        let picked = answers.picked.entry(q).or_default();
+                        if !picked.remove(&o) {
+                            if !multi {
+                                picked.clear();
+                            }
+                            picked.insert(o);
+                        }
+                    }
+                    None
+                }
+                "own" => {
+                    if let Some(q) = number(0) {
+                        answers.own.insert(q, value.unwrap_or_default().to_string());
+                    }
+                    None
+                }
+                "submit" => {
+                    let input = answered(&request.input, answers);
+                    *answer = Some(t!("ai.answered").into_owned());
+                    Some(protocol::allow(id, &input, Vec::new()))
+                }
+                "allow" | "plan_edits" => {
+                    *answer = Some(t!("ai.allowed").into_owned());
+                    if verb == "plan_edits" {
+                        new_mode = Some(Mode::AcceptEdits);
+                    }
+                    Some(protocol::allow(id, &request.input, Vec::new()))
+                }
+                "always" => {
+                    let Some(rule) = number(0).and_then(|i| request.suggestions.get(i)).cloned()
+                    else {
+                        return;
+                    };
+                    *answer = Some(ui::rule_label(&rule));
+                    // A rule that changes the mode: the list says so.
+                    if rule["type"] == "setMode" {
+                        shown_mode = rule["mode"].as_str().and_then(Mode::from_name);
+                    }
+                    Some(protocol::allow(id, &request.input, vec![rule]))
+                }
+                "deny" => {
+                    let reason = why.trim();
+                    let said = if reason.is_empty() {
+                        "The user refused. Do not try it again another way.".to_string()
+                    } else {
+                        format!("The user refused: {reason}")
+                    };
+                    *answer = Some(t!("ai.denied").into_owned());
+                    Some(protocol::deny(id, &said))
+                }
+                _ => return,
+            };
+            if let Some(mode) = shown_mode {
+                state.mode = mode;
+            }
+            (message, claude, new_mode)
+        };
+        if let (Some(message), Some(claude)) = (message, claude) {
+            if let Err(e) = claude.send(&message) {
+                self.lock().chat.entries.push(Entry::Error(e));
+            }
+        }
+        if let Some(mode) = then {
+            self.lock().mode = mode;
+            self.control(json!({"subtype": "set_permission_mode", "mode": mode.name()}));
+        }
+        self.draw();
+    }
+
+    /// Shows what an edit that waits would change.
+    fn see_asked(&self, id: &str) {
+        let request = self.lock().chat.entries.iter().find_map(|e| match e {
+            Entry::Ask { request, .. } if request.id == id => Some(request.clone()),
+            _ => None,
+        });
+        let Some(request) = request else { return };
+        match changes::preview(&request.tool, &request.input) {
+            Some((path, before, after)) => {
+                let name = path.display().to_string();
+                if let Err(e) = self.host.open_diff(
+                    (format!("{name} — {}", t!("ai.now")), before),
+                    (format!("{name} — {}", t!("ai.proposed")), after),
+                ) {
+                    self.host.error(e.message);
+                }
+            }
+            None => self.host.error(t!("ai.no_preview")),
+        }
+    }
+
+    fn changed_at(&self, index: &str) -> Option<(PathBuf, Before)> {
+        let index: usize = index.parse().ok()?;
+        self.lock()
+            .changes
+            .files
+            .iter()
+            .nth(index)
+            .map(|(p, b)| (p.clone(), b.clone()))
+    }
+
+    pub fn ui_event(&self, event: &UiEvent) {
+        let action = event.action.as_str();
+        let value = event.text();
+        if let Some(rest) = action.strip_prefix("ask|") {
+            let mut parts = rest.split('|');
+            let (Some(id), Some(verb)) = (parts.next(), parts.next()) else {
+                return;
+            };
+            let rest: Vec<&str> = parts.collect();
+            if verb == "diff" {
+                self.see_asked(id);
+            } else {
+                self.answer(id, verb, &rest, value);
+            }
+            return;
+        }
+        if let Some(index) = action.strip_prefix("open:") {
+            if let Some((path, _)) = self.changed_at(index) {
+                if let Err(e) = self.host.open_file(path, None) {
+                    self.host.error(e.message);
+                }
+            }
+            return;
+        }
+        if let Some(index) = action.strip_prefix("diff:") {
+            if let Some((path, before)) = self.changed_at(index) {
+                let before = match before {
+                    Before::Text(text) => text,
+                    Before::New => String::new(),
+                    Before::Unknown => return,
+                };
+                let now = std::fs::read_to_string(&path).unwrap_or_default();
+                let name = path.display().to_string();
+                if let Err(e) = self.host.open_diff(
+                    (format!("{name} — {}", t!("ai.before")), before),
+                    (format!("{name} — {}", t!("ai.now")), now),
+                ) {
+                    self.host.error(e.message);
+                }
+            }
+            return;
+        }
+        if let Some(index) = action.strip_prefix("copy:") {
+            let said =
+                index
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| match self.lock().chat.entries.get(i) {
+                        Some(Entry::Claude { text, .. }) => Some(text.clone()),
+                        _ => None,
+                    });
+            if let Some(said) = said {
+                self.host.copy(said);
+            }
+            return;
+        }
+        match action {
+            // Typed: kept, not drawn again.
+            "prompt" => self.lock().draft = value.unwrap_or_default().to_string(),
+            "send" => {
+                let message = match value {
+                    // Enter gives the text; the button sends what is kept.
+                    Some(text) => text.to_string(),
+                    None => self.lock().draft.clone(),
+                };
+                // The editor replaces the text of a field only when the
+                // plugin changes what it drew: what was typed is drawn
+                // first, so that emptying it is a change.
+                self.lock().draft.clone_from(&message);
+                self.draw();
+                self.send(&message);
+            }
+            "stop" => self.stop(),
+            "new" => self.new_conversation(),
+            "reload" => {
+                self.reload_sessions();
+                self.refresh_status();
+            }
+            "follow" => {
+                {
+                    let mut state = self.lock();
+                    state.follow = event.checked().unwrap_or(true);
+                    state.save();
+                }
+                self.draw();
+            }
+            "every" => {
+                {
+                    let mut state = self.lock();
+                    state.every_folder = event.checked().unwrap_or(false);
+                    state.save();
+                }
+                self.draw();
+                self.reload_sessions();
+            }
+            "folder" => {
+                let Some(label) = value else { return };
+                let picked = if label == t!("ai.folder_browse") {
+                    self.host
+                        .pick_folder(t!("ai.folder_pick"))
+                        .ok()
+                        .flatten()
+                        .filter(|f| f.is_dir())
+                } else {
+                    let folders = self.lock().folders();
+                    folders
+                        .into_iter()
+                        .find(|(name, _)| name == label)
+                        .map(|(_, folder)| folder)
+                };
+                match picked {
+                    Some(folder) => self.pick_folder(folder),
+                    None => self.draw(),
+                }
+            }
+            "account" => {
+                let wanted = {
+                    let state = self.lock();
+                    state
+                        .accounts
+                        .iter()
+                        .position(|a| Some(a.name.as_str()) == value)
+                        .filter(|i| *i != state.picked)
+                };
+                let Some(index) = wanted else { return };
+                // A conversation belongs to its account.
+                if !self.may_leave() {
+                    self.draw();
+                    return;
+                }
+                self.reset();
+                {
+                    let mut state = self.lock();
+                    state.picked = index;
+                    state.sessions.clear();
+                    state.save();
+                }
+                self.draw();
+                self.reload_sessions();
+                self.refresh_status();
+            }
+            "mode" => {
+                let mode = Mode::ALL
+                    .into_iter()
+                    .find(|m| value == Some(t!(m.key()).as_ref()));
+                if let Some(mode) = mode {
+                    self.set_mode(mode);
+                }
+            }
+            "session" => {
+                let Some(label) = value else { return };
+                if label == t!("ai.new_conversation") {
+                    self.new_conversation();
+                    return;
+                }
+                let session = {
+                    let state = self.lock();
+                    state
+                        .sessions
+                        .iter()
+                        .find(|s| ui::session_label(s, state.every_folder) == label)
+                        .filter(|s| state.chat.session.as_deref() != Some(s.id.as_str()))
+                        .cloned()
+                };
+                match session {
+                    Some(session) if self.may_leave() => self.resume(session),
+                    _ => self.draw(),
+                }
+            }
+            "changes.toggle" => {
+                {
+                    let mut state = self.lock();
+                    state.changes_open = !state.changes_open;
+                }
+                self.draw();
+            }
+            // The size the status line has.
+            "status" => {
+                if let Some(ScreenInput::Resize { cols, .. }) = ScreenInput::from_event(event) {
+                    let changed = {
+                        let mut state = self.lock();
+                        std::mem::replace(&mut state.status_cols, cols) != cols
+                    };
+                    if changed {
+                        self.show_status();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The input of a question with the answers in it, as Claude Code reads
+/// them: by question, the labels picked and the user's own words.
+fn answered(input: &Value, answers: &crate::chat::Answers) -> Value {
+    let mut result = input.clone();
+    let mut given = serde_json::Map::new();
+    for (q, question) in input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let mut parts: Vec<String> = answers
+            .picked
+            .get(&q)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| question["options"][*o]["label"].as_str())
+            .map(str::to_string)
+            .collect();
+        if let Some(own) = answers.own.get(&q).filter(|o| !o.trim().is_empty()) {
+            // Words of one's own take the place of a single choice.
+            if question["multiSelect"] != true {
+                parts.clear();
+            }
+            parts.push(own.trim().to_string());
+        }
+        let name = question["question"].as_str().unwrap_or_default();
+        given.insert(name.to_string(), Value::String(parts.join(", ")));
+    }
+    result["answers"] = Value::Object(given);
+    result
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::Answers;
+
+    #[test]
+    fn the_answers_go_back_by_question() {
+        let input = json!({"questions": [
+            {"question": "A?", "options": [{"label": "x"}, {"label": "y"}]},
+            {"question": "B?", "multiSelect": true, "options": [{"label": "1"}, {"label": "2"}]}]});
+        let mut answers = Answers::default();
+        answers.picked.entry(0).or_default().insert(1);
+        answers.picked.entry(1).or_default().extend([0, 1]);
+        answers.own.insert(1, " three ".into());
+        let result = answered(&input, &answers);
+        assert_eq!(result["answers"], json!({"A?": "y", "B?": "1, 2, three"}));
+        assert_eq!(result["questions"], input["questions"]);
+        answers.own.insert(0, "mine".into());
+        assert_eq!(answered(&input, &answers)["answers"]["A?"], "mine");
+    }
+}
