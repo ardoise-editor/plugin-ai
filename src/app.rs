@@ -292,7 +292,11 @@ impl Ctx {
             )
         };
         let ctx = self.clone();
-        let arguments = protocol::arguments(mode, resume.as_deref());
+        let (model, extra) = {
+            let state = self.lock();
+            (state.model.clone(), state.extra_args.clone())
+        };
+        let arguments = protocol::arguments(mode, resume.as_deref(), &model, &extra);
         let claude = Arc::new(Claude::start(&account, &folder, &arguments, move |said| {
             ctx.heard(generation, said);
         })?);

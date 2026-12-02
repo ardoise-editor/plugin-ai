@@ -122,6 +122,7 @@ pub fn screen(id: &str, screen: &vt100::Screen, dir: &std::path::Path, highlight
         dir: (!dir.as_os_str().is_empty()).then(|| dir.to_path_buf()),
         highlight: highlight.to_string(),
         height: None,
+        ..Screen::default()
     }
 }
 

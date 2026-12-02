@@ -24,6 +24,11 @@ pub struct Settings {
     pub every_folder: bool,
     /// The folders the user said Claude Code may work in.
     pub trusted: BTreeSet<PathBuf>,
+    /// The model of new conversations: an alias (`opus`, `sonnet`, `haiku`)
+    /// or an id; empty is the one Claude Code chooses.
+    pub model: String,
+    /// More arguments for `claude`, typed on one line.
+    pub extra_args: String,
 }
 
 impl Default for Settings {
@@ -34,6 +39,8 @@ impl Default for Settings {
             follow: true,
             every_folder: false,
             trusted: BTreeSet::new(),
+            model: String::new(),
+            extra_args: String::new(),
         }
     }
 }
@@ -56,6 +63,12 @@ pub struct State {
     pub follow: bool,
     pub every_folder: bool,
     pub trusted: BTreeSet<PathBuf>,
+    /// What the settings page keeps, and what it shows waiting for Apply.
+    pub model: String,
+    pub extra_args: String,
+    pub draft_model: String,
+    pub draft_extra_args: String,
+    pub settings_wait: bool,
     pub workspace: Vec<PathBuf>,
     /// The files open in the editor.
     pub open_files: BTreeSet<PathBuf>,
@@ -114,6 +127,8 @@ impl State {
             follow: self.follow,
             every_folder: self.every_folder,
             trusted: self.trusted.clone(),
+            model: self.model.clone(),
+            extra_args: self.extra_args.clone(),
         }
     }
 
@@ -133,5 +148,31 @@ impl State {
         self.follow = settings.follow;
         self.every_folder = settings.every_folder;
         self.trusted = settings.trusted;
+        self.draft_model = settings.model.clone();
+        self.draft_extra_args = settings.extra_args.clone();
+        self.model = settings.model;
+        self.extra_args = settings.extra_args;
+    }
+
+    /// How many settings of the page are changed and not kept.
+    pub fn settings_pending(&self) -> usize {
+        usize::from(self.model.trim() != self.draft_model.trim())
+            + usize::from(self.extra_args.trim() != self.draft_extra_args.trim())
+    }
+
+    pub fn settings_keep(&mut self) {
+        self.model = self.draft_model.trim().to_string();
+        self.extra_args = self.draft_extra_args.trim().to_string();
+        self.save();
+    }
+
+    pub fn settings_cancel(&mut self) {
+        self.draft_model = self.model.clone();
+        self.draft_extra_args = self.extra_args.clone();
+    }
+
+    pub fn settings_reset(&mut self) {
+        self.draft_model.clear();
+        self.draft_extra_args.clear();
     }
 }

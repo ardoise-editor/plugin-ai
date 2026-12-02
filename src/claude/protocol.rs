@@ -62,7 +62,7 @@ impl Mode {
 }
 
 /// The arguments of `claude` for a conversation, new or taken up again.
-pub fn arguments(mode: Mode, resume: Option<&str>) -> Vec<String> {
+pub fn arguments(mode: Mode, resume: Option<&str>, model: &str, extra: &str) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -87,7 +87,41 @@ pub fn arguments(mode: Mode, resume: Option<&str>) -> Vec<String> {
         args.push("--resume".into());
         args.push(session.into());
     }
+    if !model.trim().is_empty() {
+        args.push("--model".into());
+        args.push(model.trim().into());
+    }
+    args.extend(words(extra));
     args
+}
+
+/// Words typed on one line: those with spaces go between quotes.
+pub fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut word, mut quote, mut any) = (String::new(), None::<char>, false);
+    for c in line.chars() {
+        match (c, quote) {
+            ('"' | '\'', None) => {
+                quote = Some(c);
+                any = true;
+            }
+            (c, Some(q)) if c == q => quote = None,
+            (c, None) if c.is_whitespace() => {
+                if any {
+                    out.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            (c, _) => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(word);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,7 +407,7 @@ mod tests {
     #[test]
     fn nothing_is_skipped_by_the_arguments_but_when_asked() {
         for mode in Mode::ALL {
-            let args = arguments(mode, None);
+            let args = arguments(mode, None, "", "");
             assert_eq!(
                 args.contains(&"--dangerously-skip-permissions".to_string()),
                 mode == Mode::Bypass,
@@ -383,7 +417,7 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--permission-prompt-tool", "stdio"]));
         }
-        let args = arguments(Mode::Plan, Some("abc"));
+        let args = arguments(Mode::Plan, Some("abc"), "", "");
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(args.windows(2).any(|w| w == ["--resume", "abc"]));
         assert_eq!(Mode::from_name("manual"), Some(Mode::Ask));
