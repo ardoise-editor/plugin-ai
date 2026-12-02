@@ -65,5 +65,9 @@
   "ai.waiting_for_you": "Claude attend votre réponse",
   "ai.why_refused": "En cas de refus, pourquoi (facultatif)",
   "ai.working": "Claude travaille…",
-  "ai.you": "Vous"
+  "ai.you": "Vous",
+  "ai.settings_model": "Modèle",
+  "ai.settings_model_help": "Le modèle avec lequel démarrent les nouvelles conversations : opus, sonnet, haiku, ou un identifiant complet. Vide : celui que Claude Code choisit. Une conversation déjà commencée garde le sien.",
+  "ai.settings_args": "Arguments en plus",
+  "ai.settings_args_help": "Ajoutés à la ligne de commande de claude pour les nouvelles conversations, tapés sur une ligne (guillemets autour de ce qui a des espaces). Le compte est celui choisi dans le chat ; sa clé est gardée par Claude Code, pas ici."
 }

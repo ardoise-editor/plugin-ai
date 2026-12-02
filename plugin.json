@@ -21,7 +21,8 @@
       { "id": "ai.send_lines", "title": { "en": "Send These Lines to Claude", "fr": "Envoyer ces lignes à Claude" }, "menus": ["editor"] }
     ],
     "panels": [
-      { "id": "chat", "title": { "en": "AI — Claude", "fr": "IA — Claude" }, "icon": "", "location": "right" }
+      { "id": "chat", "title": { "en": "AI — Claude", "fr": "IA — Claude" }, "icon": "", "location": "right" },
+      { "id": "settings", "title": { "en": "AI", "fr": "IA" }, "location": "settings" }
     ]
   }
 }

@@ -8,6 +8,7 @@ mod chat;
 mod claude;
 mod folders;
 mod mention;
+mod settings;
 mod snapshot;
 mod state;
 mod statusline;
@@ -20,6 +21,8 @@ use ardoise_plugin::{run, Host, Plugin};
 use rust_i18n::t;
 
 use app::{Ctx, PANEL};
+
+const SETTINGS: &str = "settings";
 use claude::accounts;
 
 rust_i18n::i18n!("locales", fallback = "en");
@@ -101,6 +104,11 @@ impl Plugin for Ai {
     }
 
     fn panel_opened(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            let ctx = self.ctx(host);
+            host.render(SETTINGS, settings::view(&ctx.lock()));
+            return;
+        }
         if panel != PANEL {
             return;
         }
@@ -121,6 +129,55 @@ impl Plugin for Ai {
     fn ui_event(&mut self, host: &Host, event: &UiEvent) {
         if event.panel == PANEL {
             self.ctx(host).ui_event(event);
+        } else if event.panel == SETTINGS {
+            let ctx = self.ctx(host);
+            let text = event.text().unwrap_or_default().to_string();
+            let mut state = ctx.lock();
+            match event.action.as_str() {
+                "model" => state.draft_model = text,
+                "extra_args" => state.draft_extra_args = text,
+                _ => return,
+            }
+            if state.settings_wait {
+                host.settings_pending(SETTINGS, state.settings_pending());
+            } else {
+                state.settings_keep();
+            }
+        }
+    }
+
+    fn settings_mode(&mut self, host: &Host, draft: bool) {
+        let ctx = self.ctx(host);
+        let mut state = ctx.lock();
+        state.settings_wait = draft;
+        if draft {
+            host.settings_pending(SETTINGS, state.settings_pending());
+        }
+    }
+
+    fn settings_apply(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.ctx(host).lock().settings_keep();
+            host.settings_pending(SETTINGS, 0);
+        }
+    }
+
+    fn settings_cancel(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            let ctx = self.ctx(host);
+            ctx.lock().settings_cancel();
+            host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, settings::view(&ctx.lock()));
+        }
+    }
+
+    fn settings_reset(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            let ctx = self.ctx(host);
+            let mut state = ctx.lock();
+            state.settings_reset();
+            host.settings_pending(SETTINGS, state.settings_pending());
+            host.render(SETTINGS, settings::view(&state));
         }
     }
 
@@ -156,7 +213,9 @@ impl Plugin for Ai {
 
     fn settings_changed(&mut self, host: &Host, settings: &Settings) {
         rust_i18n::set_locale(&settings.locale);
-        self.ctx(host).draw();
+        let ctx = self.ctx(host);
+        ctx.draw();
+        host.render(SETTINGS, settings::view(&ctx.lock()));
     }
 
     fn shutdown(&mut self, host: &Host) {
