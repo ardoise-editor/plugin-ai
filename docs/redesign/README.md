@@ -10,7 +10,7 @@ account that is not logged in, a permission.
 | Wide, dark | ![](before-wide-dark.png) | ![](after-wide-dark.png) |
 | Wide, light | ![](before-wide-light.png) | ![](after-wide-light.png) |
 
-## What the SDK (0.22) does not allow yet
+## What the SDK (0.23) does not allow yet
 
 | In the mockups | What is missing | What is done instead |
 | --- | --- | --- |

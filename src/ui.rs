@@ -2,14 +2,16 @@
 //! waits for an answer, the field and the status line. Made from the state
 //! only.
 
+use std::collections::BTreeSet;
+
 use ardoise_plugin::ui::*;
 use rust_i18n::t;
 use serde_json::Value;
 
 use crate::acp::protocol::Login;
-use crate::agent::{Agent, Choice, Kind, Request, Session, ToolUse};
+use crate::agent::{Agent, Choice, Kind, Progress, Request, Session, ToolUse};
 use crate::changes;
-use crate::chat::{summary, Answers, Entry, ToolState};
+use crate::chat::{is_list, summary, Answers, Entry, Message, ToolState};
 use crate::claude::protocol::Mode;
 use crate::folders;
 use crate::state::State;
@@ -96,10 +98,10 @@ const BETWEEN: f32 = 6.0;
 const NARROW: f32 = 420.0;
 
 /// Nodes with their widths, on as many rows as the room asks for: the editor
-/// does not wrap a row. `kept`: what is left free at the end of the first.
-fn rows(room: f32, nodes: Vec<(f32, Node)>, kept: f32) -> Vec<Vec<Node>> {
+/// does not wrap a row. `end`: the width of what goes after the last.
+fn rows(room: f32, nodes: Vec<(f32, Node)>, end: Option<f32>) -> Vec<Vec<Node>> {
     let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
-    let mut left = room - kept;
+    let mut left = room;
     for (width, node) in nodes {
         if width > left && rows.last().is_some_and(|r| !r.is_empty()) {
             rows.push(Vec::new());
@@ -110,15 +112,19 @@ fn rows(room: f32, nodes: Vec<(f32, Node)>, kept: f32) -> Vec<Vec<Node>> {
             row.push(node);
         }
     }
+    if end.is_some_and(|width| width > left) {
+        // Not alone on its row: the last one goes down with it.
+        let last = rows.last_mut().filter(|r| r.len() > 1).and_then(Vec::pop);
+        rows.push(last.into_iter().collect());
+    }
     rows
 }
 
-/// The same one under the other; `end` goes to the right of the first.
+/// The same one under the other; `end` goes to the right of the last.
 fn flow(room: f32, nodes: Vec<(f32, Node)>, end: Option<(f32, Node)>) -> Node {
-    let kept = end.as_ref().map_or(0.0, |(width, _)| width + BETWEEN);
-    let mut rows = rows(room, nodes, kept);
-    if let Some((_, node)) = end {
-        rows[0].extend([fill(), node]);
+    let mut rows = rows(room, nodes, end.as_ref().map(|(width, _)| *width));
+    if let (Some((_, node)), Some(last)) = (end, rows.last_mut()) {
+        last.extend([fill(), node]);
     }
     column(rows.into_iter().map(|r| row(r).spacing(BETWEEN))).spacing(BETWEEN)
 }
@@ -238,7 +244,7 @@ fn title(state: &State) -> String {
     let listed = state.sessions.iter().find(|s| Some(s.id.as_str()) == id);
     // Begun just now, not listed yet: what was asked first.
     let asked = state.chat.entries.iter().find_map(|e| match e {
-        Entry::User(said) => Some(said),
+        Entry::User(said) => Some(&said.text).filter(|t| !t.is_empty()),
         _ => None,
     });
     match listed.map(|s| &s.title).or(asked) {
@@ -331,6 +337,24 @@ struct Act<'a> {
     state: Option<&'a ToolState>,
     side: bool,
     answer: Option<&'a str>,
+    /// What a command printed.
+    output: &'a str,
+}
+
+/// What is drawn together, between two things said.
+enum Part<'a> {
+    /// Thought, or being so.
+    Thought(&'a str, bool),
+    Act(Act<'a>),
+}
+
+impl<'a> Part<'a> {
+    fn act(&self) -> Option<&Act<'a>> {
+        match self {
+            Part::Act(act) => Some(act),
+            Part::Thought(..) => None,
+        }
+    }
 }
 
 /// Whether an entry is drawn with those around it, as what was done.
@@ -338,6 +362,7 @@ fn is_act(entry: &Entry) -> bool {
     matches!(
         entry,
         Entry::Tool { .. }
+            | Entry::Thought { .. }
             | Entry::Ask {
                 answer: Some(_),
                 ..
@@ -347,36 +372,71 @@ fn is_act(entry: &Entry) -> bool {
 
 /// What entries that follow each other did: a permission goes with its tool.
 /// `asked`: the tools that wait, which their permission shows.
-fn acts<'a>(entries: &'a [Entry], asked: &[&str]) -> Vec<Act<'a>> {
-    let mut acts: Vec<Act> = Vec::new();
+fn parts<'a>(entries: &'a [Entry], asked: &[&str]) -> Vec<Part<'a>> {
+    let mut parts: Vec<Part> = Vec::new();
     for entry in entries {
         match entry {
             Entry::Tool { tool, .. } if asked.contains(&tool.id.as_str()) => {}
-            Entry::Tool { tool, state, side } => acts.push(Act {
+            // Shown as the list it makes.
+            Entry::Tool {
+                tool, side: false, ..
+            } if is_list(tool) => {}
+            Entry::Thought { text, writing } => parts.push(Part::Thought(text, *writing)),
+            Entry::Tool {
+                tool,
+                state,
+                side,
+                output,
+            } => parts.push(Part::Act(Act {
                 tool,
                 state: Some(state),
                 side: *side,
                 answer: None,
-            }),
+                output,
+            })),
             Entry::Ask {
                 request, answer, ..
             } => {
                 let answer = answer.as_deref();
-                let known = acts.iter_mut().rev().find(|a| a.tool.id == request.tool.id);
+                let known = parts.iter_mut().rev().find_map(|p| match p {
+                    Part::Act(act) if act.tool.id == request.tool.id => Some(act),
+                    _ => None,
+                });
                 match known {
                     Some(act) => act.answer = answer,
-                    None => acts.push(Act {
+                    None => parts.push(Part::Act(Act {
                         tool: &request.tool,
                         state: None,
                         side: false,
                         answer,
-                    }),
+                        output: "",
+                    })),
                 }
             }
             _ => {}
         }
     }
-    acts
+    parts
+}
+
+/// How what was done is drawn.
+struct Look<'a> {
+    room: f32,
+    /// That of the conversation, left out of the paths.
+    folder: &'a str,
+    /// The commands whose output is shown.
+    outputs: &'a BTreeSet<String>,
+}
+
+/// The most of what a command printed shown without scrolling, in pixels.
+const OUTPUT: f32 = 220.0;
+
+/// What a command printed.
+fn output(text: &str, room: f32) -> Node {
+    let cols = (room / 7.5).max(10.0) as usize;
+    let lines = text.lines().map(|l| l.chars().count() / cols + 1);
+    let height = lines.sum::<usize>() as f32 * 17.0 + 6.0;
+    scroll(mono(visible(text))).height(height.min(OUTPUT))
 }
 
 /// An answer as a pill; a rule, which is long, is only said to be one.
@@ -395,9 +455,8 @@ fn is_rule(answer: &str) -> bool {
     answer.starts_with(&format!("{} : ", t!("ai.always")))
 }
 
-/// `pill`: its answer is said here, not above. `folder`: that of the
-/// conversation, left out of the paths.
-fn act_line(act: &Act, pill: bool, folder: &str) -> Node {
+/// `pill`: its answer is said here, not above.
+fn act_line(act: &Act, pill: bool, look: &Look) -> Node {
     let mark = match act.state {
         Some(ToolState::Running) => "…",
         Some(ToolState::Failed(_)) => "✗",
@@ -405,7 +464,7 @@ fn act_line(act: &Act, pill: bool, folder: &str) -> Node {
     };
     let indent = if act.side { "↳ " } else { "" };
     let what = visible(&summary(act.tool));
-    let what = what.strip_prefix(folder).unwrap_or(&what).to_string();
+    let what = what.strip_prefix(look.folder).unwrap_or(&what).to_string();
     // A command says it all; a file does not say what was done of it.
     let what = if act.tool.kind == Kind::Command && !what.is_empty() {
         what
@@ -417,13 +476,21 @@ fn act_line(act: &Act, pill: bool, folder: &str) -> Node {
         let (text, tone) = answer_pill(answer);
         line.push(badge(text, tone));
     }
+    let shown = look.outputs.contains(&act.tool.id);
+    if !act.output.is_empty() {
+        let action = format!("output|{}", act.tool.id);
+        line.push(picto("ai.output", &action, "terminal").active(shown));
+    }
     let mut lines = vec![row(line).spacing(6.0).top()];
+    if shown {
+        lines.push(output(act.output, look.room));
+    }
     if let Some(rule) = act.answer.filter(|a| is_rule(a)) {
         lines.push(muted(rule));
     }
     let denied = act.answer == Some(t!("ai.denied").as_ref());
     match act.state {
-        Some(ToolState::Failed(why)) if !why.is_empty() && !denied => {
+        Some(ToolState::Failed(why)) if !why.is_empty() && !denied && !shown => {
             lines.push(text(cut(&visible(why), 300)).style(TextStyle::Error));
         }
         _ => {}
@@ -431,12 +498,58 @@ fn act_line(act: &Act, pill: bool, folder: &str) -> Node {
     column(lines).spacing(2.0)
 }
 
+fn thought(text: &str) -> Node {
+    muted(visible(text.trim()))
+}
+
+/// What was thought, on one line that opens.
+fn thoughts(parts: &[Part], first: usize, open: bool, room: f32) -> Option<Node> {
+    let all: Vec<(&str, bool)> = parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Thought(text, writing) => Some((*text, *writing)),
+            Part::Act(_) => None,
+        })
+        .collect();
+    let (last, writing) = all.last()?;
+    let label = if *writing {
+        t!("ai.thinking")
+    } else {
+        t!("ai.thought")
+    };
+    // While it thinks: where it is.
+    let said = if *writing {
+        last.trim().lines().last().unwrap_or_default()
+    } else {
+        all[0].0
+    };
+    let left = room - text_width(&label) - 60.0;
+    let head = tree_item("all", label)
+        .detail(one_line(&said.replace("**", ""), left.max(40.0)))
+        .expandable()
+        .expanded(open);
+    let mut nodes = vec![tree(format!("group|{first}"), [head])];
+    if open {
+        nodes.extend(all.iter().map(|(text, _)| thought(text)));
+    }
+    Some(column(nodes).spacing(4.0))
+}
+
 /// What was done between two things said, on one line that opens. `first`:
 /// where it begins in the conversation.
-fn work(acts: &[Act], first: usize, open: bool, room: f32, folder: &str) -> Node {
-    if let [act] = acts {
-        return act_line(act, true, folder);
+fn work(parts: &[Part], first: usize, open: bool, look: &Look) -> Node {
+    let room = look.room;
+    let acts: Vec<&Act> = parts.iter().filter_map(Part::act).collect();
+    if acts.len() < 2 {
+        let mut nodes: Vec<Node> = thoughts(parts, first, open, room).into_iter().collect();
+        if let [act] = acts[..] {
+            let before = matches!(parts.first(), Some(Part::Act(_)));
+            let at = if before { 0 } else { nodes.len() };
+            nodes.insert(at, act_line(act, true, look));
+        }
+        return column(nodes).spacing(4.0);
     }
+    let acts = acts.as_slice();
     let count = acts.len();
     let label = if acts.iter().all(|a| a.tool.kind == Kind::Command) {
         t!("ai.commands", count = count)
@@ -460,7 +573,8 @@ fn work(acts: &[Act], first: usize, open: bool, room: f32, folder: &str) -> Node
     }
     let is =
         |wanted: fn(&ToolState) -> bool| acts.iter().filter(move |a| a.state.is_some_and(wanted));
-    let running = is(|s| *s == ToolState::Running).count() > 0;
+    let thinks = matches!(parts.last(), Some(Part::Thought(_, true)));
+    let running = thinks || is(|s| *s == ToolState::Running).count() > 0;
     let refused = t!("ai.denied");
     let denied = acts
         .iter()
@@ -507,7 +621,10 @@ fn work(acts: &[Act], first: usize, open: bool, room: f32, folder: &str) -> Node
     }
     let mut nodes = vec![tree(format!("group|{first}"), [head])];
     if open {
-        nodes.extend(acts.iter().map(|act| act_line(act, !same, folder)));
+        nodes.extend(parts.iter().map(|part| match part {
+            Part::Thought(text, _) => thought(text),
+            Part::Act(act) => act_line(act, !same, look),
+        }));
     }
     column(nodes).spacing(4.0)
 }
@@ -984,7 +1101,11 @@ fn beginning(state: &State) -> Vec<Node> {
     let buttons = SUGGESTIONS.iter().enumerate().map(|(i, key)| {
         with_width(button(t!(*key), format!("suggest|{i}")).button_style(ButtonStyle::Outline))
     });
-    nodes.extend(rows(room, buttons.collect(), 0.0).into_iter().map(centered));
+    nodes.extend(
+        rows(room, buttons.collect(), None)
+            .into_iter()
+            .map(centered),
+    );
     nodes
 }
 
@@ -992,7 +1113,11 @@ fn conversation(state: &State) -> Node {
     let entries = &state.chat.entries;
     let who = state.who();
     let room = room(state);
-    let folder = folder_prefix(state);
+    let look = Look {
+        room,
+        folder: &folder_prefix(state),
+        outputs: &state.chat.outputs,
+    };
     let mut first = entries.len().saturating_sub(SHOWN);
     // What was done together stays so.
     while first > 0 && first < entries.len() && is_act(&entries[first - 1]) {
@@ -1028,20 +1153,25 @@ fn conversation(state: &State) -> Node {
         i += entries[i..].iter().take_while(|e| is_act(e)).count();
         if i > begin {
             let open = state.chat.open.contains(&begin);
-            let acts = acts(&entries[begin..i], &asked);
-            if !acts.is_empty() {
-                nodes.push(work(&acts, begin, open, room, &folder));
+            let parts = parts(&entries[begin..i], &asked);
+            if !parts.is_empty() {
+                nodes.push(work(&parts, begin, open, &look));
             }
             continue;
         }
         i += 1;
         nodes.push(match entry {
-            Entry::User(said) => column([
-                space(4.0),
-                text(t!("ai.you")).style(TextStyle::Caption),
-                text(said.clone()),
-            ])
-            .spacing(2.0),
+            Entry::User(said) => {
+                let mut nodes = vec![space(4.0), text(t!("ai.you")).style(TextStyle::Caption)];
+                if !said.pictures.is_empty() {
+                    let tile = |path: &std::path::PathBuf| (SEEN.0, seen(state, path, SEEN.1));
+                    nodes.push(flow(room, said.pictures.iter().map(tile).collect(), None));
+                }
+                if !said.text.is_empty() {
+                    nodes.push(text(said.text.clone()));
+                }
+                column(nodes).spacing(2.0)
+            }
             Entry::Answer {
                 text: said,
                 writing,
@@ -1059,7 +1189,7 @@ fn conversation(state: &State) -> Node {
                 answer: None,
             } => ask_card(state, request, answers, why),
             // Drawn with what was done.
-            Entry::Tool { .. } | Entry::Ask { .. } => space(0.0),
+            Entry::Tool { .. } | Entry::Thought { .. } | Entry::Ask { .. } => space(0.0),
             Entry::Login { why, logins } => login_card(state, why, logins),
             Entry::Error(said) => text(said.clone()).style(TextStyle::Error),
         });
@@ -1068,6 +1198,106 @@ fn conversation(state: &State) -> Node {
         nodes.push(muted(t!("ai.working", agent = who)));
     }
     scroll(column(nodes).spacing(8.0)).stick_to_bottom()
+}
+
+/// Whether the list of what is to do is unfolded.
+pub fn todos_shown(state: &State) -> bool {
+    let left = |t: &crate::agent::Todo| t.progress != Progress::Done;
+    // Folded when there is more to show over the field: the conversation
+    // needs its room.
+    let alone = state.queue.is_empty() && state.attached.is_empty();
+    let open = state.chat.todos_open;
+    open.unwrap_or_else(|| alone && state.chat.todos.iter().any(left))
+}
+
+/// What the assistant has to do, and how far it is.
+fn todos(state: &State) -> Node {
+    let todos = &state.chat.todos;
+    if todos.is_empty() {
+        return space(0.0);
+    }
+    let room = room(state) - 40.0;
+    let done = todos.iter().filter(|t| t.progress == Progress::Done);
+    let count = t!("ai.todos", done = done.count(), all = todos.len());
+    let open = todos_shown(state);
+    let arrow = if open { "▾" } else { "▸" };
+    let mut head =
+        vec![button(format!("{arrow} {count}"), "todos").button_style(ButtonStyle::Ghost)];
+    let now = todos.iter().find(|t| t.progress == Progress::Doing);
+    if let Some(now) = now.filter(|_| !open) {
+        let left = room - text_width(&count) - 30.0;
+        head.push(muted(one_line(&now.text, left.max(40.0))));
+    }
+    let mut nodes = vec![row(head).spacing(6.0)];
+    if open {
+        let line = |todo: &crate::agent::Todo| {
+            let said = one_line(&todo.text, room);
+            match todo.progress {
+                Progress::Done => muted(format!("✓ {said}")),
+                Progress::Doing => heading(format!("▸ {said}")),
+                Progress::Todo => text(format!("○ {said}")),
+            }
+        };
+        let tall = (todos.len() as f32 * 23.0).min(160.0);
+        let lines = column(todos.iter().map(line)).spacing(4.0);
+        nodes.push(scroll(lines).height(tall));
+    }
+    column(nodes).spacing(2.0)
+}
+
+/// What waits for the assistant to be done.
+fn queued(state: &State) -> Option<Node> {
+    if state.queue.is_empty() {
+        return None;
+    }
+    let room = room(state) - 100.0;
+    let line = |(i, message): (usize, &Message)| {
+        let count = message.pictures.len();
+        let mut said = message.text.clone();
+        if count > 0 {
+            said = format!("{} {said}", t!("ai.pictures", count = count));
+        }
+        row([
+            muted("↳"),
+            text(one_line(&said, room.max(60.0))),
+            fill(),
+            picto("ai.queue_edit", &format!("queue.edit|{i}"), "pencil"),
+            picto("ai.queue_drop", &format!("queue.drop|{i}"), "x"),
+        ])
+        .spacing(4.0)
+    };
+    let title = muted(t!("ai.queued", agent = state.who()));
+    let lines = state.queue.iter().enumerate().map(line);
+    Some(card([title].into_iter().chain(lines)).spacing(2.0))
+}
+
+/// The room of a picture: beside the field, and in the conversation.
+/// As wide as it may be, and its height.
+const TILE: (f32, f32) = (96.0, 48.0);
+const SEEN: (f32, f32) = (200.0, 100.0);
+
+fn seen(state: &State, path: &std::path::Path, height: f32) -> Node {
+    if state.draws_pictures {
+        return picture(path, height);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    muted(one_line(&name, 2.0 * height)).icon("file")
+}
+
+/// The pictures given with what is typed.
+fn attached(state: &State) -> Option<Node> {
+    if state.attached.is_empty() {
+        return None;
+    }
+    let tile = |(i, path): (usize, &std::path::PathBuf)| {
+        let tile = row([
+            seen(state, path, TILE.1),
+            picto("ai.picture_drop", &format!("attached.drop|{i}"), "x"),
+        ]);
+        (TILE.0 + 32.0, tile.spacing(2.0))
+    };
+    let tiles = state.attached.iter().enumerate().map(tile).collect();
+    Some(flow(room(state), tiles, None))
 }
 
 fn changed_files(state: &State) -> Node {
@@ -1167,6 +1397,14 @@ fn session_bar(state: &State) -> [Node; 2] {
             }
         }
     } else {
+        let (models, picked) = state.claude_models();
+        let label = models.iter().find(|(value, _)| *value == picked);
+        add(
+            "model".into(),
+            models.iter().map(|(_, label)| label.clone()).collect(),
+            label.map(|(_, label)| label.clone()),
+            None,
+        );
         add(
             "mode".into(),
             Mode::ALL.map(|m| t!(m.key()).into_owned()).to_vec(),
@@ -1234,14 +1472,25 @@ fn foot(state: &State) -> Node {
             .icon("play")
             .with_label()
     };
-    let (beside, send) = with_width(send);
+    let (mut beside, send) = with_width(send);
+    // While it works, what is sent waits.
+    let queue = state.chat.busy.then(|| picto("ai.queue", "send", "play"));
+    if queue.is_some() {
+        beside += 34.0;
+    }
     let usage = usage(state);
-    let left = room(state) - beside - usage.as_ref().map_or(0.0, |(width, _)| *width) - 24.0;
-    let hint = [t!("ai.enter_hint"), t!("ai.enter_hint_short")]
+    let left = room(state) - beside - usage.as_ref().map_or(0.0, |(width, _)| *width) - 66.0;
+    let hint = ["ai.enter_hint_full", "ai.enter_hint", "ai.enter_hint_short"]
         .into_iter()
+        .map(|key| t!(key))
         .find(|hint| text_width(hint) <= left);
-    let mut nodes = vec![muted(hint.unwrap_or_default()), fill()];
+    let mut nodes = vec![
+        picto("ai.add_file", "add", "plus"),
+        muted(hint.unwrap_or_default()),
+        fill(),
+    ];
     nodes.extend(usage.map(|(_, node)| node));
+    nodes.extend(queue);
     nodes.push(send);
     row(nodes).spacing(8.0)
 }
@@ -1252,7 +1501,7 @@ pub fn field_lines(state: &State) -> usize {
     let cols = ((room(state) - 18.0) / 7.5).max(10.0) as usize;
     let lines = state.draft.split('\n');
     let lines: usize = lines.map(|l| l.chars().count() / cols + 1).sum();
-    lines.clamp(3, 10)
+    lines.clamp(5, 12)
 }
 
 pub fn panel(state: &State) -> Node {
@@ -1283,6 +1532,8 @@ pub fn panel(state: &State) -> Node {
             Node::Screen(Box::new(screen))
         }
     };
+    let height = field_lines(state) as f32 * 16.25 + 18.0;
+    let height = state.field_height.unwrap_or(height);
     // Always as many children: the field keeps the keyboard.
     column([
         header,
@@ -1291,10 +1542,15 @@ pub fn panel(state: &State) -> Node {
         sessions,
         conversation(state),
         changed_files(state),
+        todos(state),
         waiting,
+        column(queued(state).into_iter().chain(attached(state))).spacing(6.0),
         editor("prompt", state.draft.clone(), "")
             .on_submit("send")
-            .height(field_lines(state) as f32 * 16.25 + 18.0),
+            .on_attach("attach")
+            .on_resize("height")
+            .complete_after(['/', '@'])
+            .height(height),
         foot(state),
         status,
     ])
@@ -1339,6 +1595,7 @@ mod tests {
         let ran = |id: &str, command: &str, state| Entry::Tool {
             tool: used(id, "Bash", serde_json::json!({"command": command})),
             state,
+            output: format!("printed by {id}"),
             side: false,
         };
         let answered = |id: &str, answer: &str| Entry::Ask {
@@ -1350,8 +1607,15 @@ mod tests {
             why: String::new(),
             answer: Some(answer.into()),
         };
+        let look = |outputs| Look {
+            room: 900.0,
+            folder: "/a/",
+            outputs,
+        };
+        let none = BTreeSet::new();
         let drawn = |entries: &[Entry], open| {
-            serde_json::to_string(&work(&acts(entries, &[]), 3, open, 900.0, "/a/")).unwrap()
+            let work = work(&parts(entries, &[]), 3, open, &look(&none));
+            serde_json::to_string(&work).unwrap()
         };
         let always = t!("ai.always_allowed").into_owned();
         let mut entries = vec![
@@ -1396,6 +1660,38 @@ mod tests {
             one.contains("grep -n x") && !one.contains("group|"),
             "{one}"
         );
+        // What it printed is shown when it is asked for.
+        assert!(one.contains("output|a") && !one.contains("printed by a"));
+        let shown = BTreeSet::from(["a".to_string()]);
+        let shown = work(&parts(&entries[..2], &[]), 3, false, &look(&shown));
+        assert!(serde_json::to_string(&shown)
+            .unwrap()
+            .contains("printed by a"));
+        // What was thought is folded, and does not part what was done.
+        let thought = |text: &str, writing| Entry::Thought {
+            text: text.into(),
+            writing,
+        };
+        let mut thinking = vec![thought("First.\nThen more", false)];
+        assert!(drawn(&thinking, false).contains("First. Then more"));
+        thinking.push(entries[0].clone());
+        let one = drawn(&thinking, false);
+        assert!(
+            one.contains("Thought") && one.contains("grep -n x"),
+            "{one}"
+        );
+        thinking.extend([thought("Now this", true), entries[2].clone()]);
+        let closed = drawn(&thinking, false);
+        assert!(closed.contains("2 commands") && !closed.contains("Now this"));
+        assert!(drawn(&thinking, true).contains("Now this"));
+        // The tools of the list of what is to do are not drawn here.
+        let list = Entry::Tool {
+            tool: used("l", "TaskCreate", Value::Null),
+            state: ToolState::Done,
+            output: String::new(),
+            side: false,
+        };
+        assert!(parts(&[list], &[]).is_empty());
     }
 
     #[test]
@@ -1411,10 +1707,10 @@ mod tests {
             };
             children.iter().map(count).collect::<Vec<_>>()
         };
-        // The last of the first row: what is at the right, after a filling.
+        // The last of the last row: what is at the right, after a filling.
         assert_eq!(rows(1000.0), [5]);
-        assert_eq!(rows(270.0), [4, 1]);
-        assert_eq!(rows(120.0), [3, 1, 1]);
+        assert_eq!(rows(270.0), [2, 3]);
+        assert_eq!(rows(120.0), [1, 1, 1, 2]);
         assert_eq!(one_line("a\n  b", 100.0), "a b");
         assert!(text_width(&one_line(&"word ".repeat(40), 100.0)) <= 110.0);
         assert!(one_line(&"i".repeat(400), 100.0).ends_with('…'));

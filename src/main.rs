@@ -9,8 +9,10 @@ mod app;
 mod changes;
 mod chat;
 mod claude;
+mod complete;
 mod folders;
 mod mention;
+mod pictures;
 mod process;
 mod settings;
 mod snapshot;
@@ -20,7 +22,9 @@ mod ui;
 
 use std::path::{Path, PathBuf};
 
-use ardoise_plugin::protocol::{Context, InitializeParams, Settings, UiEvent};
+use ardoise_plugin::protocol::{
+    CompletionParams, Completions, Context, InitializeParams, Settings, UiEvent,
+};
 use ardoise_plugin::{run, Host, Plugin};
 use rust_i18n::t;
 
@@ -108,6 +112,7 @@ impl Plugin for Ai {
             state.data_dir = params.data_dir.clone();
             state.workspace = params.workspace.clone();
             state.home = accounts::home();
+            state.draws_pictures = draws_pictures(&params.app_version);
         }
         let read = |name: &str| std::fs::read_to_string(params.data_dir.join(name)).ok();
         let settings: state::Settings = read("settings.json")
@@ -124,8 +129,12 @@ impl Plugin for Ai {
             state.limits = read("limits.json")
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            state.models = read("models.json")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             state.load(settings);
         }
+        pictures::clean(&params.data_dir);
         ctx.tick();
     }
 
@@ -187,6 +196,17 @@ impl Plugin for Ai {
         } else if event.panel == SETTINGS {
             self.settings_event(host, event);
         }
+    }
+
+    fn completion(
+        &mut self,
+        host: &Host,
+        params: &CompletionParams,
+    ) -> Result<Completions, String> {
+        if params.panel != PANEL {
+            return Ok(Completions::default());
+        }
+        Ok(self.ctx(host).complete(&params.text, params.offset))
     }
 
     fn settings_mode(&mut self, host: &Host, draft: bool) {
@@ -271,6 +291,21 @@ impl Plugin for Ai {
     }
 }
 
+fn draws_pictures(editor: &str) -> bool {
+    let mut parts = editor.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+    (parts.next(), parts.next()) >= (Some(2), Some(22))
+}
+
 fn main() -> std::io::Result<()> {
     run(Ai::default())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_older_editor_is_given_no_picture() {
+        for (version, draws) in [("2.21.1", false), ("2.22.0", true), ("3.0.0", true)] {
+            assert_eq!(super::draws_pictures(version), draws, "{version}");
+        }
+    }
 }

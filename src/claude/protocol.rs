@@ -4,7 +4,8 @@
 
 use serde_json::{json, Value};
 
-use crate::agent::{Event, Kind, Limits, Request, ToolUse, Window};
+use crate::agent::{Event, Kind, Limits, Model, Request, Slash, ToolUse, Window};
+use crate::pictures::Picture;
 
 /// How Claude asks before it acts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,8 +64,18 @@ impl Mode {
     }
 }
 
+/// What it thinks is said too. An older `claude` refuses this argument.
+pub const THINKING: &str = "--thinking-display";
+
 /// The arguments of `claude` for a conversation, new or taken up again.
-pub fn arguments(mode: Mode, resume: Option<&str>, model: &str, extra: &str) -> Vec<String> {
+/// `thinks`: it knows how to say what it thinks.
+pub fn arguments(
+    mode: Mode,
+    resume: Option<&str>,
+    model: &str,
+    thinks: bool,
+    extra: &str,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -76,9 +87,15 @@ pub fn arguments(mode: Mode, resume: Option<&str>, model: &str, extra: &str) -> 
         // What it asks comes to the plugin, and waits for its answer.
         "--permission-prompt-tool",
         "stdio",
+        // The list of what is to do: not given to the latest models unless
+        // it is asked for. The other tools stay.
+        "--allowedTools=TaskCreate,TaskUpdate,TaskList,TaskGet",
     ]
     .map(String::from)
     .to_vec();
+    if thinks {
+        args.extend([THINKING.into(), "summarized".into()]);
+    }
     if mode == Mode::Bypass {
         args.push("--dangerously-skip-permissions".into());
     } else {
@@ -141,7 +158,7 @@ pub fn tool(id: &str, name: &str, input: &Value) -> ToolUse {
     }
 }
 
-fn text_of(content: &Value) -> String {
+pub fn text_of(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
@@ -158,6 +175,27 @@ fn window(value: &Value) -> Option<Window> {
         used_percentage: (value["utilization"].as_f64()? * 100.0).clamp(0.0, 100.0),
         resets_at: value["resetsAt"].as_i64().unwrap_or_default(),
     })
+}
+
+fn commands(v: &Value) -> Option<Vec<Slash>> {
+    let said = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().to_string();
+    let read = |c: &Value| Slash {
+        name: said(c, "name"),
+        about: said(c, "description"),
+        hint: said(c, "argumentHint"),
+    };
+    Some(v.as_array()?.iter().map(read).collect())
+}
+
+fn models(v: &Value) -> Option<Vec<Model>> {
+    let said = |m: &Value, key: &str| m[key].as_str().unwrap_or_default().to_string();
+    let read = |m: &Value| Model {
+        value: said(m, "value"),
+        name: said(m, "displayName"),
+        id: said(m, "resolvedModel"),
+    };
+    let models: Vec<Model> = v.as_array()?.iter().map(read).collect();
+    (!models.is_empty()).then_some(models)
 }
 
 /// What a line says (none: nothing the panel needs).
@@ -180,25 +218,34 @@ pub fn parse(line: &str) -> Vec<Event> {
                 .map(Event::ModeChanged)
                 .into_iter()
                 .collect(),
+            "commands_changed" => vec![Event::Offers {
+                models: None,
+                commands: commands(&v["commands"]),
+            }],
             _ => Vec::new(),
         },
-        "stream_event" => {
+        "stream_event" if !side => {
             let delta = &v["event"]["delta"];
-            match delta["text"].as_str() {
-                Some(text) if !side && delta["type"] == "text_delta" => {
-                    vec![Event::Delta(text.to_string())]
-                }
-                _ => Vec::new(),
-            }
+            let piece = |key: &str| {
+                let piece = delta[key].as_str().filter(|p| !p.is_empty());
+                piece.map(str::to_string)
+            };
+            let event = match delta["type"].as_str() {
+                Some("text_delta") => piece("text").map(Event::Delta),
+                Some("thinking_delta") => piece("thinking").map(Event::Thinking),
+                _ => None,
+            };
+            event.into_iter().collect()
         }
         "assistant" => {
             let blocks = v["message"]["content"].as_array();
             let blocks = blocks.map(Vec::as_slice).unwrap_or_default();
-            let text: Vec<&str> = blocks
-                .iter()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .collect();
+            // The whole of the blocks of a kind.
+            let whole = |kind: &str| {
+                let blocks = blocks.iter().filter(|b| b["type"] == kind);
+                let said: Vec<&str> = blocks.filter_map(|b| b[kind].as_str()).collect();
+                (!said.is_empty()).then(|| said.join("\n"))
+            };
             let tools = blocks
                 .iter()
                 .filter(|b| b["type"] == "tool_use")
@@ -220,7 +267,9 @@ pub fn parse(line: &str) -> Vec<Event> {
                     + input
             });
             vec![Event::Said {
-                text: (!text.is_empty()).then(|| text.join("\n")),
+                // Empty when it keeps it for itself.
+                thought: whole("thinking").filter(|t| !t.trim().is_empty()),
+                text: whole("text"),
                 tools,
                 context: context.filter(|_| !side),
                 side,
@@ -268,6 +317,15 @@ pub fn parse(line: &str) -> Vec<Event> {
                 .unwrap_or_default()
                 .to_string(),
         )],
+        "control_response" => {
+            // What it answers when it starts.
+            let answer = &v["response"]["response"];
+            let (models, commands) = (models(&answer["models"]), commands(&answer["commands"]));
+            if models.is_none() && commands.is_none() {
+                return Vec::new();
+            }
+            vec![Event::Offers { models, commands }]
+        }
         "rate_limit_event" => {
             let windows = &v["rate_limit_info"]["unifiedWindows"];
             let limits = Limits {
@@ -308,8 +366,34 @@ pub fn parse(line: &str) -> Vec<Event> {
     }
 }
 
-pub fn user_message(text: &str) -> Value {
-    json!({"type": "user", "message": {"role": "user", "content": text}})
+pub fn user_message(text: &str, pictures: &[Picture]) -> Value {
+    let mut content = json!(text);
+    if !pictures.is_empty() {
+        let block = |p: &Picture| {
+            json!({"type": "image",
+                   "source": {"type": "base64", "media_type": p.media, "data": p.data}})
+        };
+        let mut blocks: Vec<Value> = pictures.iter().map(block).collect();
+        if !text.is_empty() {
+            blocks.push(json!({"type": "text", "text": text}));
+        }
+        content = Value::Array(blocks);
+    }
+    json!({"type": "user", "message": {"role": "user", "content": content}})
+}
+
+/// The pictures among the blocks of a message.
+pub fn pictures(content: &Value) -> Vec<Picture> {
+    let blocks = content.as_array().into_iter().flatten();
+    blocks
+        .filter(|b| b["type"] == "image")
+        .filter_map(|b| {
+            Some(Picture {
+                media: b["source"]["media_type"].as_str()?.into(),
+                data: b["source"]["data"].as_str()?.into(),
+            })
+        })
+        .collect()
 }
 
 pub fn control(id: &str, request: Value) -> Value {
@@ -354,7 +438,7 @@ mod tests {
     #[test]
     fn nothing_is_skipped_by_the_arguments_but_when_asked() {
         for mode in Mode::ALL {
-            let args = arguments(mode, None, "", "");
+            let args = arguments(mode, None, "", true, "");
             assert_eq!(
                 args.contains(&"--dangerously-skip-permissions".to_string()),
                 mode == Mode::Bypass,
@@ -364,9 +448,10 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--permission-prompt-tool", "stdio"]));
         }
-        let args = arguments(Mode::Plan, Some("abc"), "", "");
+        let args = arguments(Mode::Plan, Some("abc"), "", false, "");
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(args.windows(2).any(|w| w == ["--resume", "abc"]));
+        assert!(!args.contains(&THINKING.to_string()));
         assert_eq!(Mode::from_name("manual"), Some(Mode::Ask));
         assert_eq!(Mode::from_name("nope"), None);
     }
@@ -413,6 +498,7 @@ mod tests {
                       "cache_creation_input_tokens": 10, "output_tokens": 5}}}),
         );
         let Event::Said {
+            thought: None,
             text,
             tools,
             context,
@@ -462,5 +548,64 @@ mod tests {
             .to_string()
         )
         .is_empty());
+    }
+
+    #[test]
+    fn what_it_offers_and_what_it_thinks_are_read() {
+        let answer = one(
+            json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": "init", "response": {
+                "models": [{"value": "default", "displayName": "Default", "resolvedModel": "claude-x"}],
+                "commands": [{"name": "cost", "description": "What it costs", "argumentHint": "[a]"}]}}}),
+        );
+        let Event::Offers {
+            models: Some(models),
+            commands: Some(commands),
+        } = answer
+        else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(
+            (models[0].value.as_str(), models[0].id.as_str()),
+            ("default", "claude-x")
+        );
+        assert_eq!(
+            (commands[0].name.as_str(), commands[0].hint.as_str()),
+            ("cost", "[a]")
+        );
+        // The answer to another question says nothing of them.
+        let other = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": "m", "response": {"model": "claude-x"}}});
+        assert!(parse(&other.to_string()).is_empty());
+        let piece = json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"delta": {"type": "thinking_delta", "thinking": "Hm"}}});
+        assert_eq!(one(piece), Event::Thinking("Hm".into()));
+        let whole = |text: &str| {
+            one(json!({"type": "assistant", "message": {"content": [
+                {"type": "thinking", "thinking": text}]}}))
+        };
+        assert!(matches!(
+            whole("Hm"),
+            Event::Said {
+                thought: Some(_),
+                text: None,
+                ..
+            }
+        ));
+        assert!(matches!(whole(""), Event::Said { thought: None, .. }));
+    }
+
+    #[test]
+    fn a_picture_goes_with_what_is_said_and_is_read_back() {
+        let picture = Picture {
+            media: "image/png".into(),
+            data: "aGk=".into(),
+        };
+        let sent = user_message("See", std::slice::from_ref(&picture));
+        let content = &sent["message"]["content"];
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["text"], "See");
+        assert_eq!(pictures(content), [picture]);
+        assert_eq!(user_message("See", &[])["message"]["content"], "See");
     }
 }

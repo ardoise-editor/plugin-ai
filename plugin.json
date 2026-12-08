@@ -1,7 +1,7 @@
 {
   "id": "ardoise.ai",
   "name": { "en": "AI", "fr": "IA" },
-  "version": "1.1.0",
+  "version": "1.2.0",
   "api": 1,
   "description": {
     "en": "Claude Code, or another agent (OpenCode, Codex, Gemini…), in a panel: a chat, its permissions, your accounts and conversations, and the files it changes",

@@ -16,11 +16,15 @@ pub fn mention(path: &Path, folder: Option<&Path>, lines: Option<(usize, usize)>
         Some((line, _)) => format!("#L{line}"),
         None => String::new(),
     };
-    // A name with a space is kept together by quotes.
+    named(&format!("{name}{lines}"))
+}
+
+/// A name with a space is kept together by quotes.
+pub fn named(name: &str) -> String {
     if name.contains(char::is_whitespace) {
-        format!("@\"{name}{lines}\"")
+        format!("@\"{name}\"")
     } else {
-        format!("@{name}{lines}")
+        format!("@{name}")
     }
 }
 

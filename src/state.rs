@@ -5,18 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::acp::agents::{AcpAgent, Configs};
 use crate::acp::link::Link;
 use crate::acp::protocol::{Reader, Setting};
-use crate::agent::{Agent, Limits, Session};
+use crate::agent::{Agent, Limits, Model, Session, Slash};
 use crate::changes::{Changes, Snapshot};
-use crate::chat::Chat;
+use crate::chat::{Chat, Message};
 use crate::claude::accounts::Account;
 use crate::claude::protocol::Mode;
 use crate::process::Process;
+
+/// The model Claude Code chooses, as it is asked for.
+pub const DEFAULT: &str = "default";
 
 /// The choices kept from one run to the next.
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,6 +43,8 @@ pub struct Settings {
     pub logins: BTreeMap<String, String>,
     /// What the settings page says of each other agent.
     pub agents: Configs,
+    /// The height the user gave the field (none: that of its text).
+    pub field_height: Option<f32>,
 }
 
 /// By agent, by setting it offers: the value picked.
@@ -57,6 +63,7 @@ impl Default for Settings {
             picks: Picks::new(),
             logins: BTreeMap::new(),
             agents: Configs::new(),
+            field_height: None,
         }
     }
 }
@@ -163,6 +170,21 @@ pub struct State {
     /// A past conversation is being read.
     pub loading: bool,
     pub draft: String,
+    /// The pictures given with it.
+    pub attached: Vec<PathBuf>,
+    pub field_height: Option<f32>,
+    /// What was sent while the assistant works: said when it is done.
+    pub queue: Vec<Message>,
+    /// A message is on its way: another one waits.
+    pub sending: bool,
+    /// The models of Claude Code, by account, as last known.
+    pub models: BTreeMap<String, Vec<Model>>,
+    /// The commands, by agent and folder.
+    pub commands: BTreeMap<(String, PathBuf), Vec<Slash>>,
+    /// Where `claude` was asked what it offers.
+    pub asked_offers: BTreeSet<(String, PathBuf)>,
+    /// `claude` is too old to say what it thinks.
+    pub old_claude: bool,
     pub changes: Changes,
     pub changes_open: bool,
     /// The list of the conversations is shown.
@@ -178,6 +200,9 @@ pub struct State {
     pub status_printed: String,
     pub status_cols: u16,
     pub shown: bool,
+    /// The editor draws pictures (2.22): an older one can't read a panel that
+    /// has some.
+    pub draws_pictures: bool,
     /// Numbers the control requests sent.
     pub requests: u64,
 }
@@ -296,6 +321,96 @@ impl State {
             .or_else(|| (!self.home.as_os_str().is_empty()).then_some(self.home.as_path()))
     }
 
+    /// What could not be said goes back in the field, before what is there.
+    pub fn give_back(&mut self, message: Message) {
+        if self.draft.trim().is_empty() {
+            self.draft = message.text;
+        } else if !message.text.is_empty() {
+            self.draft = format!("{}\n\n{}", message.text, self.draft);
+        }
+        let mut pictures = message.pictures;
+        pictures.append(&mut self.attached);
+        self.attached = pictures;
+    }
+
+    /// The same for all that waits.
+    pub fn queue_back(&mut self) {
+        for message in std::mem::take(&mut self.queue).into_iter().rev() {
+            self.give_back(message);
+        }
+    }
+
+    /// What Claude Code or the agent said it offers, here.
+    pub fn offers(&mut self, models: Option<Vec<Model>>, commands: Option<Vec<Slash>>) {
+        let key = self.key();
+        if let Some(commands) = commands {
+            if let Some(folder) = self.folder().map(Path::to_path_buf) {
+                self.commands.insert((key.clone(), folder), commands);
+            }
+        }
+        if let Some(models) = models {
+            if self.models.get(&key) != Some(&models) {
+                self.models.insert(key, models);
+                if let Ok(json) = serde_json::to_string(&self.models) {
+                    let _ = std::fs::write(self.data_dir.join("models.json"), json);
+                }
+            }
+        }
+    }
+
+    /// The commands of the assistant in the folder of the conversation.
+    pub fn slash_commands(&self) -> &[Slash] {
+        let here = self.folder().map(|f| (self.key(), f.to_path_buf()));
+        let commands = here.and_then(|here| self.commands.get(&here));
+        commands.map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The models of Claude Code: how each is asked for and named; and the
+    /// one of the conversation, or of the next one.
+    pub fn claude_models(&self) -> (Vec<(String, String)>, String) {
+        let known = self.models.get(&self.key()).map(Vec::as_slice);
+        let known = known.unwrap_or_default();
+        let name = crate::statusline::model_name;
+        let default = match known.iter().find(|m| m.value == DEFAULT) {
+            Some(model) if !model.id.is_empty() => {
+                t!("ai.model_default", model = name(&model.id)).into_owned()
+            }
+            _ => t!("ai.model_default_unknown").into_owned(),
+        };
+        let mut models = vec![(DEFAULT.to_string(), default)];
+        if known.is_empty() {
+            models.extend(["opus", "sonnet", "haiku"].map(|alias| {
+                let label = name(&format!("claude-{alias}"));
+                (alias.to_string(), label)
+            }));
+        }
+        let others = known.iter().filter(|m| m.value != DEFAULT);
+        models.extend(others.map(|m| (m.value.clone(), m.name.clone())));
+        let next = match self.model.trim() {
+            "" => DEFAULT,
+            model => model,
+        };
+        let running = self.chat.model.as_str();
+        let is = |m: &&Model| m.id == running || m.value == running;
+        let picked = match &self.chat.picked_model {
+            Some(picked) => picked.as_str(),
+            None if running.is_empty() => next,
+            None => {
+                let mut same = known.iter().filter(is);
+                let asked = same.clone().find(|m| m.value == next);
+                let other = || same.find(|m| m.value != DEFAULT);
+                asked
+                    .or_else(other)
+                    .map_or(running, |model| model.value.as_str())
+            }
+        }
+        .to_string();
+        if !models.iter().any(|(value, _)| *value == picked) {
+            models.push((picked.clone(), name(&picked)));
+        }
+        (crate::acp::protocol::named(models), picked)
+    }
+
     /// The folders the list offers (see [`crate::folders::choices`]).
     pub fn folders(&self) -> Vec<(String, PathBuf)> {
         crate::folders::choices(&self.home, &self.workspace, &self.open_files, self.folder())
@@ -331,6 +446,7 @@ impl State {
                 .collect(),
             logins: self.logins.clone(),
             agents: self.configs.clone(),
+            field_height: self.field_height,
         }
     }
 
@@ -349,6 +465,7 @@ impl State {
         self.mode = kept_mode(Mode::from_name(&settings.mode).unwrap_or_default());
         self.picked_mode = self.mode;
         self.follow = settings.follow;
+        self.field_height = settings.field_height;
         self.every_folder = settings.every_folder;
         self.trusted = settings.trusted;
         self.draft_model = settings.model.clone();
@@ -439,6 +556,70 @@ impl State {
 mod tests {
     use super::*;
     use crate::acp::agents::AcpAgent;
+
+    #[test]
+    fn the_model_shown_is_the_one_that_answers() {
+        let data = tempfile::tempdir().unwrap();
+        let mut state = State {
+            data_dir: data.path().into(),
+            ..State::default()
+        };
+        let labels = |state: &State| {
+            let (models, picked) = state.claude_models();
+            let label = models.iter().find(|(v, _)| *v == picked).unwrap().1.clone();
+            (models.len(), label)
+        };
+        // Not known yet.
+        assert_eq!(labels(&state), (4, "Default".into()));
+        let model = |value: &str, name: &str, id: &str| Model {
+            value: value.into(),
+            name: name.into(),
+            id: id.into(),
+        };
+        let offered = vec![
+            model("default", "Default (recommended)", "claude-opus-5-5"),
+            model("opus", "Opus 5.5", "claude-opus-5-5"),
+            model("haiku", "Haiku 5.5", "claude-haiku-5-5"),
+        ];
+        state.offers(Some(offered), None);
+        assert!(data.path().join("models.json").exists());
+        assert_eq!(labels(&state), (3, "Default (Opus 5.5)".into()));
+        // One of the settings that is not listed.
+        state.model = "claude-opus-4-1".into();
+        assert_eq!(labels(&state), (4, "Opus 4.1".into()));
+        // The conversation has its own, that of the next ones aside.
+        state.chat.model = "claude-haiku-5-5".into();
+        assert_eq!(labels(&state), (3, "Haiku 5.5".into()));
+        state.chat.model = "claude-opus-5-5".into();
+        assert_eq!(labels(&state).1, "Opus 5.5");
+        state.model.clear();
+        assert_eq!(labels(&state).1, "Default (Opus 5.5)");
+        state.chat.picked_model = Some("haiku".into());
+        assert_eq!(labels(&state).1, "Haiku 5.5");
+    }
+
+    #[test]
+    fn what_waits_goes_back_in_the_field_in_order() {
+        let mut state = State {
+            draft: "typed".into(),
+            attached: vec!["/c.png".into()],
+            queue: vec![
+                Message {
+                    text: "one".into(),
+                    pictures: vec!["/a.png".into()],
+                },
+                "two".into(),
+            ],
+            ..State::default()
+        };
+        state.queue_back();
+        assert_eq!(state.draft, "one\n\ntwo\n\ntyped");
+        assert_eq!(
+            state.attached,
+            [PathBuf::from("/a.png"), PathBuf::from("/c.png")]
+        );
+        assert!(state.queue.is_empty());
+    }
 
     #[test]
     fn skipping_everything_is_not_kept() {

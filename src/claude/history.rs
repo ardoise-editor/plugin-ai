@@ -9,8 +9,10 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::protocol::tool;
+use super::protocol::{self, tool};
 use crate::agent::{Session, ToolUse};
+use crate::chat::is_list;
+use crate::pictures::Picture;
 
 /// The conversations looked at, the latest ones.
 const MOST: usize = 300;
@@ -19,13 +21,17 @@ const MOST: usize = 300;
 const HEAD: u64 = 1024 * 1024;
 const TAIL: u64 = 256 * 1024;
 
+/// Whether a line is of the user: not of an agent, nor added by the program.
+fn is_user(line: &Value) -> bool {
+    line["type"] == "user"
+        && line["isMeta"].as_bool() != Some(true)
+        && line["isSidechain"].as_bool() != Some(true)
+}
+
 /// What the user typed in a line, if it is that: not what a tool answered,
 /// nor what the program added.
 fn prompt(line: &Value) -> Option<String> {
-    if line["type"] != "user"
-        || line["isMeta"].as_bool() == Some(true)
-        || line["isSidechain"].as_bool() == Some(true)
-    {
+    if !is_user(line) {
         return None;
     }
     let content = &line["message"]["content"];
@@ -119,11 +125,20 @@ pub fn list(config: &Path, folder: Option<&Path>) -> Vec<Session> {
 /// A piece of a past conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Past {
-    User(String),
+    User {
+        text: String,
+        pictures: Vec<Picture>,
+    },
     Claude(String),
+    Thought(String),
     Tool(ToolUse),
-    /// A tool failed or was refused.
-    Failed(String),
+    /// How a tool ended.
+    Result {
+        id: String,
+        error: bool,
+        text: String,
+        data: Value,
+    },
 }
 
 /// What was said in a conversation, its last `most` pieces, and the model
@@ -132,6 +147,9 @@ pub fn transcript(file: &Path, most: usize) -> Result<(Vec<Past>, Option<String>
     let reader = BufReader::new(File::open(file).map_err(|e| e.to_string())?);
     let mut past = std::collections::VecDeque::new();
     let mut model = None;
+    let mut pieces = 0;
+    // The list of what is to do is made of all that was said of it.
+    let (mut lists, mut listed) = (std::collections::BTreeSet::new(), Vec::new());
     for line in reader.split(b'\n').map_while(Result::ok) {
         let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
@@ -148,8 +166,18 @@ pub fn transcript(file: &Path, most: usize) -> Result<(Vec<Past>, Option<String>
             }
         }
         let mut found = Vec::new();
-        if let Some(text) = prompt(&v) {
-            found.push(Past::User(text));
+        let pictures = if is_user(&v) {
+            protocol::pictures(&v["message"]["content"])
+        } else {
+            Vec::new()
+        };
+        match prompt(&v) {
+            Some(text) => found.push(Past::User { text, pictures }),
+            None if !pictures.is_empty() => found.push(Past::User {
+                text: String::new(),
+                pictures,
+            }),
+            None => {}
         }
         let blocks = v["message"]["content"].as_array();
         for b in blocks.into_iter().flatten() {
@@ -159,25 +187,64 @@ pub fn transcript(file: &Path, most: usize) -> Result<(Vec<Past>, Option<String>
                         found.push(Past::Claude(t.to_string()));
                     }
                 }
-                (Some("assistant"), Some("tool_use")) => found.push(Past::Tool(tool(
-                    b["id"].as_str().unwrap_or_default(),
-                    b["name"].as_str().unwrap_or_default(),
-                    &b["input"],
-                ))),
-                (Some("user"), Some("tool_result")) if b["is_error"] == true => {
-                    found.push(Past::Failed(
-                        b["tool_use_id"].as_str().unwrap_or_default().into(),
-                    ));
+                (Some("assistant"), Some("thinking")) => {
+                    if let Some(t) = b["thinking"].as_str().filter(|t| !t.trim().is_empty()) {
+                        found.push(Past::Thought(t.to_string()));
+                    }
+                }
+                (Some("assistant"), Some("tool_use")) => {
+                    let tool = tool(
+                        b["id"].as_str().unwrap_or_default(),
+                        b["name"].as_str().unwrap_or_default(),
+                        &b["input"],
+                    );
+                    if is_list(&tool) {
+                        lists.insert(tool.id.clone());
+                    }
+                    found.push(Past::Tool(tool));
+                }
+                (Some("user"), Some("tool_result")) => {
+                    let id = b["tool_use_id"].as_str().unwrap_or_default().to_string();
+                    let error = b["is_error"] == true;
+                    let data = if lists.contains(&id) {
+                        v["toolUseResult"].clone()
+                    } else {
+                        Value::Null
+                    };
+                    found.push(Past::Result {
+                        id,
+                        text: protocol::text_of(&b["content"]),
+                        error,
+                        data,
+                    });
                 }
                 _ => {}
             }
         }
+        let count = found.len();
         past.extend(found);
-        while past.len() > most {
-            past.pop_front();
+        // How a tool ended is not a piece of its own.
+        let is_piece = |p: &Past| !matches!(p, Past::Result { .. });
+        pieces += past
+            .iter()
+            .skip(past.len() - count)
+            .filter(|p| is_piece(p))
+            .count();
+        while pieces > most {
+            let Some(old) = past.pop_front() else { break };
+            pieces -= usize::from(is_piece(&old));
+            let kept = match &old {
+                Past::Tool(tool) => is_list(tool),
+                Past::Result { id, .. } => lists.contains(id),
+                _ => false,
+            };
+            if kept {
+                listed.push(old);
+            }
         }
     }
-    Ok((past.into(), model))
+    listed.extend(past);
+    Ok((listed, model))
 }
 
 #[cfg(test)]
@@ -263,9 +330,73 @@ mod tests {
         );
         let (past, model) = transcript(&file, 10).unwrap();
         assert_eq!(model.as_deref(), Some("claude-last"));
-        assert_eq!(past.len(), 4);
-        assert_eq!(past[0], Past::User("first".into()));
-        assert_eq!(past[3], Past::Failed("t".into()));
-        assert_eq!(transcript(&file, 2).unwrap().0.len(), 2);
+        assert_eq!(past.len(), 5);
+        let first = Past::User {
+            text: "first".into(),
+            pictures: Vec::new(),
+        };
+        assert_eq!(past[0], first);
+        assert_eq!(past[1], Past::Thought("x".into()));
+        assert!(
+            matches!(&past[4], Past::Result { id, error: true, text, .. } if id == "t" && text == "no")
+        );
+        // The last two, and how the last ended.
+        assert_eq!(transcript(&file, 2).unwrap().0.len(), 3);
+    }
+
+    #[test]
+    fn the_pictures_and_the_list_of_a_past_conversation_are_read_back() {
+        let config = tempfile::tempdir().unwrap();
+        let used = |id: &str, name: &str, input: Value| {
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": input}]}})
+        };
+        let ended = |id: &str, data: Value| {
+            json!({"type": "user", "toolUseResult": data, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+        };
+        let picture = |data: &str| {
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                               "data": data}})
+        };
+        let file = write(
+            config.path(),
+            "-a",
+            "s",
+            &[
+                used("1", "TaskCreate", json!({"subject": "One"})),
+                ended("1", json!({"task": {"id": "1", "subject": "One"}})),
+                used("2", "TaskCreate", json!({"subject": "Two"})),
+                ended("2", json!({"task": {"id": "2", "subject": "Two"}})),
+                used(
+                    "3",
+                    "TaskUpdate",
+                    json!({"taskId": "1", "status": "completed"}),
+                ),
+                ended("3", json!({"success": true})),
+                used("4", "Bash", json!({"command": "ls"})),
+                ended("4", json!({"stdout": "ok"})),
+                json!({"type": "user", "message": {"content": [picture("aGk=")]}}),
+                json!({"type": "user", "isMeta": true, "message": {"content": [picture("bm8=")]}}),
+            ],
+        );
+        let (past, _) = transcript(&file, 2).unwrap();
+        let mut chat = crate::chat::Chat::default();
+        chat.restore(past, config.path());
+        let todos: Vec<_> = chat
+            .todos
+            .iter()
+            .map(|t| (t.text.as_str(), t.progress))
+            .collect();
+        use crate::agent::Progress;
+        assert_eq!(todos, [("One", Progress::Done), ("Two", Progress::Todo)]);
+        let n = chat.entries.len();
+        assert!(
+            matches!(&chat.entries[n - 2], crate::chat::Entry::Tool { output, .. } if output == "ok")
+        );
+        let crate::chat::Entry::User(said) = &chat.entries[n - 1] else {
+            panic!("{:?}", chat.entries);
+        };
+        assert_eq!(std::fs::read(&said.pictures[0]).unwrap(), b"hi");
     }
 }

@@ -250,7 +250,7 @@ const LOOK: Duration = Duration::from_millis(800);
 const FOUND: usize = 30;
 /// Folders of tools and of what is built: written all the time, never what
 /// the user watches.
-const SKIPPED: &[&str] = &[
+pub const SKIPPED: &[&str] = &[
     ".git",
     "node_modules",
     "target",

@@ -369,10 +369,10 @@ mod tests {
     #[test]
     fn the_model_and_the_arguments_reach_claude() {
         use crate::claude::protocol::{arguments, Mode};
-        let args = arguments(Mode::default(), None, "sonnet", "--max-turns \"2 3\"");
+        let args = arguments(Mode::default(), None, "sonnet", true, "--max-turns \"2 3\"");
         assert!(args.windows(2).any(|w| w == ["--model", "sonnet"]));
         assert!(args.windows(2).any(|w| w == ["--max-turns", "2 3"]));
-        let plain = arguments(Mode::default(), None, "", "");
+        let plain = arguments(Mode::default(), None, "", true, "");
         assert!(!plain.contains(&"--model".to_string()));
     }
 }
