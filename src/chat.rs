@@ -283,7 +283,19 @@ impl Chat {
                     self.context_window = window;
                 }
                 if !text.is_empty() && error {
-                    self.entries.push(Entry::Error(text));
+                    // Claude Code says it as an answer too: once is enough.
+                    if matches!(self.entries.last(), Some(Entry::Answer { text: said, .. }) if said.trim() == text.trim())
+                    {
+                        self.entries.pop();
+                    }
+                    self.entries.push(if text.contains("/login") {
+                        Entry::Login {
+                            why: text,
+                            logins: Vec::new(),
+                        }
+                    } else {
+                        Entry::Error(text)
+                    });
                 } else if !text.is_empty() && said_nothing {
                     self.entries.push(Entry::Answer {
                         text,
@@ -463,6 +475,14 @@ mod tests {
             chat.entries.last(),
             Some(&Entry::Error("Not logged in".into()))
         );
+        // Said twice by Claude Code: once here, with the way out.
+        let why = "Not logged in · Please run /login";
+        chat.user("y");
+        chat.apply(said(Some(why), Vec::new()), "gone");
+        chat.apply(done(true, why), "gone");
+        let n = chat.entries.len();
+        assert_eq!(chat.entries[n - 2], Entry::User("y".into()));
+        assert!(matches!(&chat.entries[n - 1], Entry::Login { why: w, .. } if w == why));
     }
 
     #[test]

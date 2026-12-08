@@ -290,6 +290,13 @@ fn conversation_bar(state: &State) -> [Node; 2] {
     [bar, card([column([tabs]).width(240.0), found]).spacing(6.0)]
 }
 
+/// What the paths of the folder of the conversation begin with.
+fn folder_prefix(state: &State) -> String {
+    state
+        .folder()
+        .map_or_else(String::new, |f| format!("{}/", f.display()))
+}
+
 /// Something the agent did, and what was answered when it asked.
 struct Act<'a> {
     tool: &'a ToolUse,
@@ -312,10 +319,12 @@ fn is_act(entry: &Entry) -> bool {
 }
 
 /// What entries that follow each other did: a permission goes with its tool.
-fn acts(entries: &[Entry]) -> Vec<Act<'_>> {
+/// `asked`: the tools that wait, which their permission shows.
+fn acts<'a>(entries: &'a [Entry], asked: &[&str]) -> Vec<Act<'a>> {
     let mut acts: Vec<Act> = Vec::new();
     for entry in entries {
         match entry {
+            Entry::Tool { tool, .. } if asked.contains(&tool.id.as_str()) => {}
             Entry::Tool { tool, state, side } => acts.push(Act {
                 tool,
                 state: Some(state),
@@ -397,9 +406,8 @@ fn act_line(act: &Act, pill: bool, folder: &str) -> Node {
 
 /// What was done between two things said, on one line that opens. `first`:
 /// where it begins in the conversation.
-fn work(entries: &[Entry], first: usize, open: bool, room: f32, folder: &str) -> Node {
-    let acts = acts(entries);
-    if let [act] = acts.as_slice() {
+fn work(acts: &[Act], first: usize, open: bool, room: f32, folder: &str) -> Node {
+    if let [act] = acts {
         return act_line(act, true, folder);
     }
     let count = acts.len();
@@ -409,7 +417,7 @@ fn work(entries: &[Entry], first: usize, open: bool, room: f32, folder: &str) ->
         t!("ai.actions", count = count)
     };
     let mut names: Vec<String> = Vec::new();
-    for act in &acts {
+    for act in acts {
         let command = act
             .tool
             .command()
@@ -535,8 +543,64 @@ pub fn choice_answer(choice: &Choice, all: &[Choice]) -> String {
     label
 }
 
+/// The lines an edit adds and takes away, when what it replaces is known.
+fn line_count(request: &Request) -> Option<(usize, usize)> {
+    let input = &request.tool.input;
+    let pieces: Vec<(&str, &str)> = if !request.diffs.is_empty() {
+        let both = |d: &crate::agent::Diff| d.old.is_some();
+        if !request.diffs.iter().all(both) {
+            return None;
+        }
+        let piece = request.diffs.iter();
+        piece
+            .map(|d| (d.old.as_deref().unwrap_or_default(), d.new.as_str()))
+            .collect()
+    } else {
+        let one = std::slice::from_ref(input);
+        let edits = input["edits"].as_array().map_or(one, Vec::as_slice);
+        let piece = |e: &Value| e["replace_all"] != true && e["old_string"].is_string();
+        if !edits.iter().all(piece) {
+            return None;
+        }
+        edits
+            .iter()
+            .map(|e| {
+                (
+                    e["old_string"].as_str().unwrap_or_default(),
+                    e["new_string"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let mut count = (0, 0);
+    for (old, new) in pieces {
+        let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+        let most = old.len().min(new.len());
+        let begin = (0..most).take_while(|i| old[*i] == new[*i]).count();
+        let end = (0..most - begin)
+            .take_while(|i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+            .count();
+        count.0 += new.len() - begin - end;
+        count.1 += old.len() - begin - end;
+    }
+    Some(count)
+}
+
+/// Who wants to do what.
+fn wants(request: &Request, who: &str) -> Node {
+    let title = match request.tool.kind {
+        Kind::Write => t!("ai.wants_edit", agent = who),
+        Kind::Command => t!("ai.wants_run", agent = who),
+        Kind::Other => {
+            let tool = visible(&request.tool.name);
+            t!("ai.asks_permission", agent = who, tool = tool)
+        }
+    };
+    heading(title).icon("triangle-alert")
+}
+
 /// What a tool asks to do, in full.
-fn asked(request: &Request) -> Vec<Node> {
+fn asked(request: &Request, folder: &str) -> Vec<Node> {
     let input = &request.tool.input;
     let whole = match (request.tool.kind, request.tool.command()) {
         (Kind::Command, Some(command)) => command,
@@ -551,14 +615,21 @@ fn asked(request: &Request) -> Vec<Node> {
             files.join("\n")
         }
         _ => match (request.tool.name.as_str(), input["file_path"].as_str()) {
-            ("Edit" | "Write" | "MultiEdit", Some(file)) => file.to_string(),
+            ("Edit" | "Write" | "MultiEdit", Some(file)) => {
+                let file = file.strip_prefix(folder).unwrap_or(file);
+                format!("{} {file}", request.tool.name)
+            }
             _ if input.is_null() => request.tool.title.clone(),
             _ => serde_json::to_string_pretty(input).unwrap_or_default(),
         },
     };
     let long = whole.chars().count() > MOST_ASKED;
     let shown: String = whole.chars().take(MOST_ASKED).collect();
-    let mut nodes = vec![mono(visible(&shown))];
+    let mut shown = visible(&shown);
+    if let Some((more, less)) = line_count(request).filter(|_| request.tool.kind == Kind::Write) {
+        shown.push_str(&format!("  +{more} -{less}"));
+    }
+    let mut nodes = vec![mono(shown)];
     if long {
         nodes.push(text(t!("ai.truncated")).style(TextStyle::Error));
     }
@@ -632,126 +703,202 @@ fn question_card(request: &Request, answers: &Answers) -> Vec<Node> {
 }
 
 /// A permission another agent asks: its own answers, none with a reason.
-fn choice_card(request: &Request, who: &str) -> Vec<Node> {
+fn choice_card(state: &State, request: &Request, who: &str, room: f32) -> Vec<Node> {
     let id = &request.id;
-    let mut nodes = vec![heading(t!(
-        "ai.asks_permission",
-        agent = who,
-        tool = visible(&request.tool.name)
-    ))];
-    nodes.extend(asked(request));
+    let mut nodes = vec![wants(request, who)];
+    nodes.extend(asked(request, &folder_prefix(state)));
     if !request.description.is_empty() {
         // A plan to approve, or more on what it does.
         nodes.push(markdown(visible(&request.description)));
     }
-    if !request.diffs.is_empty() {
-        nodes.push(
-            button(t!("ai.see_change"), format!("ask|{id}|diff"))
-                .icon("file")
-                .with_label(),
-        );
-    }
-    let buttons = request.choices.iter().enumerate().map(|(i, choice)| {
-        button(
-            choice_label(choice, &request.choices),
-            format!("ask|{id}|choose|{i}"),
-        )
-        .button_style(match choice.kind.as_str() {
-            "allow_once" => ButtonStyle::Primary,
-            "reject_once" | "reject_always" => ButtonStyle::Danger,
-            _ => ButtonStyle::Accent,
+    let mut buttons: Vec<Node> = request
+        .choices
+        .iter()
+        .enumerate()
+        .map(|(i, choice)| {
+            button(
+                choice_label(choice, &request.choices),
+                format!("ask|{id}|choose|{i}"),
+            )
+            .button_style(match choice.kind.as_str() {
+                "allow_once" => ButtonStyle::Primary,
+                "reject_once" | "reject_always" => ButtonStyle::Danger,
+                _ => ButtonStyle::Accent,
+            })
         })
-    });
-    nodes.push(column(buttons).spacing(4.0));
+        .collect();
+    if !request.diffs.is_empty() {
+        buttons.insert(1.min(buttons.len()), see_change(id));
+    }
+    nodes.push(buttons_row(buttons, room));
     nodes
 }
 
-fn login_card(why: &str, logins: &[Login], who: &str) -> Node {
-    let mut nodes = vec![
-        text(t!("ai.login_needed", agent = who)).style(TextStyle::Error),
-        muted(visible(why)),
-        muted(t!("ai.login_hint", agent = who)),
-    ];
+fn see_change(id: &str) -> Node {
+    button(t!("ai.see_change"), format!("ask|{id}|diff"))
+        .icon("file")
+        .with_label()
+}
+
+/// Buttons side by side, on as many rows as it takes.
+fn buttons_row(buttons: Vec<Node>, room: f32) -> Node {
+    let width = |node: &Node| match node {
+        Node::Button {
+            label, icon, menu, ..
+        } => {
+            let picto = if icon.is_some() { 22.0 } else { 0.0 };
+            let chevron = if menu.is_empty() { 0.0 } else { 18.0 };
+            text_width(label) + 24.0 + picto + chevron
+        }
+        _ => 0.0,
+    };
+    flow(
+        room,
+        buttons.into_iter().map(|b| (width(&b), b)).collect(),
+        None,
+    )
+}
+
+/// The room inside a card.
+fn card_room(state: &State) -> f32 {
+    room(state) - 30.0
+}
+
+/// How to log in the account shown, in a terminal.
+pub fn login_command(state: &State) -> Option<String> {
+    let Some(Agent::Claude(account)) = state.agent() else {
+        return None;
+    };
+    let quoted = |path: &std::path::Path| {
+        let path = path.display().to_string();
+        let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+        if path.chars().all(plain) {
+            path
+        } else {
+            format!("'{}'", path.replace('\'', "'\\''"))
+        }
+    };
+    let program = account.program.as_deref().map_or("claude".into(), quoted);
+    Some(if account.standard {
+        format!("{program} /login")
+    } else {
+        format!(
+            "CLAUDE_CONFIG_DIR={} {program} /login",
+            quoted(&account.dir)
+        )
+    })
+}
+
+fn login_card(state: &State, why: &str, logins: &[Login]) -> Node {
+    let who = state.who();
+    let mut nodes = vec![text(t!("ai.login_needed", agent = who)).style(TextStyle::Error)];
+    // Said by the title already.
+    if !why.starts_with("Not logged in") {
+        nodes.push(muted(visible(why)));
+    }
+    let mut buttons = Vec::new();
+    match login_command(state) {
+        Some(command) => {
+            nodes.push(muted(t!("ai.login_terminal")));
+            nodes.push(mono(command));
+        }
+        None => nodes.push(muted(t!("ai.login_hint", agent = who))),
+    }
     for login in logins {
-        nodes.push(
-            button(visible(&login.name), format!("login|{}", login.id))
-                .button_style(ButtonStyle::Outline),
-        );
         if !login.description.is_empty() {
             nodes.push(muted(visible(&login.description)));
         }
+        buttons.push(
+            button(visible(&login.name), format!("login|{}", login.id))
+                .button_style(ButtonStyle::Accent),
+        );
     }
-    column(nodes).spacing(4.0)
+    let now = state.agent().map(Agent::label);
+    let others: Vec<MenuItem> = state
+        .agents
+        .iter()
+        .map(Agent::label)
+        .filter(|label| Some(label) != now.as_ref())
+        .map(|label| MenuItem::new(label.clone(), format!("account|{label}")))
+        .collect();
+    if !others.is_empty() {
+        buttons.push(
+            button(t!("ai.choose_account"), "")
+                .icon("users")
+                .with_label()
+                .dropdown(others),
+        );
+    }
+    if login_command(state).is_some() {
+        buttons.push(
+            button(t!("ai.login_copy"), "login.copy")
+                .button_style(ButtonStyle::Accent)
+                .icon("copy")
+                .with_label(),
+        );
+    }
+    nodes.push(buttons_row(buttons, card_room(state)));
+    card(nodes).spacing(8.0)
 }
 
-fn ask_card(request: &Request, answers: &Answers, why: &str, who: &str) -> Node {
+fn ask_card(state: &State, request: &Request, answers: &Answers, why: &str) -> Node {
     let id = &request.id;
+    let who = state.who();
+    let room = card_room(state);
     let refusal = || {
         input(format!("ask|{id}|why"), why, t!("ai.why_refused"))
             .on_submit(format!("ask|{id}|deny"))
     };
-    let mut nodes = vec![separator()];
-    match request.tool.name.as_str() {
-        _ if !request.choices.is_empty() => nodes.extend(choice_card(request, who)),
-        "AskUserQuestion" => nodes.extend(question_card(request, answers)),
-        "ExitPlanMode" => {
-            nodes.push(heading(t!("ai.plan_ready")));
-            nodes.push(markdown(
-                request.tool.input["plan"].as_str().unwrap_or_default(),
-            ));
-            nodes.push(refusal());
-            nodes.push(
-                column([
-                    button(t!("ai.approve_plan"), format!("ask|{id}|allow"))
-                        .button_style(ButtonStyle::Primary),
+    let deny =
+        |key: &str| button(t!(key), format!("ask|{id}|deny")).button_style(ButtonStyle::Danger);
+    let allow =
+        |key: &str| button(t!(key), format!("ask|{id}|allow")).button_style(ButtonStyle::Primary);
+    let nodes = match request.tool.name.as_str() {
+        _ if !request.choices.is_empty() => choice_card(state, request, &who, room),
+        "AskUserQuestion" => question_card(request, answers),
+        "ExitPlanMode" => vec![
+            heading(t!("ai.plan_ready")),
+            markdown(request.tool.input["plan"].as_str().unwrap_or_default()),
+            refusal(),
+            buttons_row(
+                vec![
+                    allow("ai.approve_plan"),
                     button(t!("ai.approve_plan_edits"), format!("ask|{id}|plan_edits")),
                     button(t!("ai.keep_planning"), format!("ask|{id}|deny")),
-                ])
-                .spacing(4.0),
-            );
-        }
-        tool => {
-            nodes.push(heading(t!("ai.asks_permission", agent = who, tool = tool)));
+                ],
+                room,
+            ),
+        ],
+        _ => {
+            let mut nodes = vec![wants(request, &who)];
             if !request.description.is_empty() {
                 nodes.push(muted(visible(&request.description)));
             }
-            nodes.extend(asked(request));
-            if request.tool.kind == Kind::Write {
-                nodes.push(
-                    button(t!("ai.see_change"), format!("ask|{id}|diff"))
-                        .icon("file")
-                        .with_label(),
-                );
-            }
+            nodes.extend(asked(request, &folder_prefix(state)));
             nodes.push(refusal());
-            nodes.push(
-                row([
-                    button(t!("ai.allow"), format!("ask|{id}|allow"))
-                        .button_style(ButtonStyle::Primary),
-                    button(t!("ai.deny"), format!("ask|{id}|deny"))
-                        .button_style(ButtonStyle::Danger),
-                ])
-                .spacing(6.0),
-            );
+            let mut buttons = vec![allow("ai.allow")];
+            if request.tool.kind == Kind::Write {
+                buttons.push(see_change(id));
+            }
             for (i, rule) in request.suggestions.iter().enumerate() {
-                nodes.push(
+                buttons.push(
                     button(rule_label(rule), format!("ask|{id}|always|{i}"))
                         .button_style(ButtonStyle::Accent),
                 );
             }
+            buttons.push(deny("ai.deny"));
+            nodes.push(buttons_row(buttons, room));
+            nodes
         }
-    }
-    nodes.push(separator());
-    column(nodes).spacing(6.0)
+    };
+    card(nodes).spacing(8.0)
 }
 
 fn conversation(state: &State) -> Node {
     let entries = &state.chat.entries;
     let who = state.who();
     let room = room(state);
-    let folder = state
-        .folder()
-        .map_or_else(String::new, |f| format!("{}/", f.display()));
+    let folder = folder_prefix(state);
     let mut first = entries.len().saturating_sub(SHOWN);
     // What was done together stays so.
     while first > 0 && first < entries.len() && is_act(&entries[first - 1]) {
@@ -770,13 +917,27 @@ fn conversation(state: &State) -> Node {
     if first > 0 {
         nodes.push(muted(t!("ai.older_hidden", count = first)));
     }
+    let asked: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Ask {
+                request,
+                answer: None,
+                ..
+            } => Some(request.tool.id.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut i = first;
     while let Some(entry) = entries.get(i) {
         let begin = i;
         i += entries[i..].iter().take_while(|e| is_act(e)).count();
         if i > begin {
             let open = state.chat.open.contains(&begin);
-            nodes.push(work(&entries[begin..i], begin, open, room, &folder));
+            let acts = acts(&entries[begin..i], &asked);
+            if !acts.is_empty() {
+                nodes.push(work(&acts, begin, open, room, &folder));
+            }
             continue;
         }
         i += 1;
@@ -802,10 +963,10 @@ fn conversation(state: &State) -> Node {
                 answers,
                 why,
                 answer: None,
-            } => ask_card(request, answers, why, &who),
+            } => ask_card(state, request, answers, why),
             // Drawn with what was done.
             Entry::Tool { .. } | Entry::Ask { .. } => space(0.0),
-            Entry::Login { why, logins } => login_card(why, logins, &who),
+            Entry::Login { why, logins } => login_card(state, why, logins),
             Entry::Error(said) => text(said.clone()).style(TextStyle::Error),
         });
     }
@@ -1006,6 +1167,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_lines_of_an_edit_are_counted_when_they_are_known() {
+        let count = |input: Value| {
+            let tool = crate::claude::protocol::tool("a", "Edit", &input);
+            line_count(&Request {
+                tool,
+                ..Request::default()
+            })
+        };
+        let edit = |old: &str, new: &str| serde_json::json!({"old_string": old, "new_string": new});
+        assert_eq!(count(edit("a", "b\nc\nd")), Some((3, 1)));
+        assert_eq!(count(edit("a\nb\nc", "a\nx\nc")), Some((1, 1)));
+        assert_eq!(count(edit("a\na", "a")), Some((0, 1)));
+        let many = serde_json::json!({"edits": [edit("a", "b"), edit("", "c")]});
+        assert_eq!(count(many), Some((2, 1)));
+        // A whole file, or the same piece wherever it is: not known.
+        assert_eq!(count(serde_json::json!({"content": "x"})), None);
+        let mut all = edit("a", "b");
+        all["replace_all"] = true.into();
+        assert_eq!(count(all), None);
+    }
+
+    #[test]
     fn what_was_done_is_one_line_that_opens() {
         let used =
             |id: &str, name: &str, input: Value| crate::claude::protocol::tool(id, name, &input);
@@ -1024,7 +1207,7 @@ mod tests {
             answer: Some(answer.into()),
         };
         let drawn = |entries: &[Entry], open| {
-            serde_json::to_string(&work(entries, 3, open, 900.0, "/a/")).unwrap()
+            serde_json::to_string(&work(&acts(entries, &[]), 3, open, 900.0, "/a/")).unwrap()
         };
         let always = t!("ai.always_allowed").into_owned();
         let mut entries = vec![

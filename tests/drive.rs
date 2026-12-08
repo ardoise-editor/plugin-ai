@@ -42,6 +42,9 @@ while IFS= read -r line; do
           say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"'"$PWD"'/notes.txt","old_string":"before","new_string":"after"}}],"usage":{"input_tokens":100,"output_tokens":0}}}'
           say '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"'"$PWD"'/notes.txt","old_string":"before","new_string":"after"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}'
           ;;
+        *"am i in"*)
+          say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Not logged in · Please run /login"}]}}'
+          say '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}' ;;
         *) say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Hello from the fake."}]}}'; done_ ;;
       esac ;;
     *'"behavior":"allow"'*)
@@ -304,7 +307,8 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     // Trusted: the permission waits in the chat, and nothing is changed.
     editor.yes = true;
     editor.press("send", json!("edit the notes"));
-    editor.shows("Claude asks to use Edit");
+    editor.shows("Claude wants to change a file");
+    editor.shows("notes.txt  +1 -1");
     editor.shows("ask|req-1|allow");
     // Typed, drawn as typed, then emptied: the editor sees a change.
     editor.drafts.clear();
@@ -498,6 +502,21 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     let args = read(log.with_extension("args"));
     assert!(!args.lines().last().unwrap().contains("--resume"), "{args}");
     assert!(args.trim_end().ends_with("--model haiku"), "{args}");
+    editor.until("the end of the turn", |e| {
+        e.panel.contains("\"action\":\"send\"")
+    });
+
+    // Not logged in: said once, with the command of this very account and
+    // the others to choose from.
+    editor.press("send", json!("am i in"));
+    editor.shows("Claude is not logged in");
+    assert!(!editor.panel.contains("Please run"), "{}", editor.panel);
+    editor.press("login.copy", Value::Null);
+    let account = format!("CLAUDE_CONFIG_DIR={}", account.display());
+    let copied = editor.hears("window/copy", "/login").to_string();
+    assert!(copied.contains(&account), "{copied}");
+    editor.press("account|OpenCode", Value::Null);
+    editor.shows("\"selected\":\"OpenCode\"");
 }
 
 /// An agent that speaks the Agent Client Protocol: it has to be logged in,
@@ -627,7 +646,7 @@ fn a_conversation_with_another_agent() {
     // Not logged in: said, with the way to; what was typed stays.
     editor.yes = true;
     editor.press("send", json!("hello"));
-    editor.shows("Tester needs you to log in.");
+    editor.shows("Tester is not logged in");
     editor.shows("Authentication required");
     editor.shows("\"value\":\"hello\"");
     // Asked for its models, it is said to start, until it refuses.
@@ -658,7 +677,7 @@ fn a_conversation_with_another_agent() {
 
     // An edit waits in the chat, is seen, then allowed.
     editor.press("send", json!("edit the notes"));
-    editor.shows("Tester asks to use edit");
+    editor.shows("Tester wants to change a file");
     editor.shows("Always allow edits here");
     let styled = editor.panel.matches("\"style\":\"accent\"").count();
     assert_eq!(styled, 1, "it is seen as a button: {}", editor.panel);

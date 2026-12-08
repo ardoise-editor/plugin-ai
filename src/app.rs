@@ -836,6 +836,11 @@ impl Ctx {
     pub fn ui_event(&self, event: &UiEvent) {
         let action = event.action.as_str();
         let value = event.text();
+        // Picked from the menu of a message, as from the list.
+        let (action, value) = match action.strip_prefix("account|") {
+            Some(label) => ("account", Some(label)),
+            None => (action, value),
+        };
         if let Some(rest) = action.strip_prefix("ask|") {
             let mut parts = rest.split('|');
             let (Some(id), Some(verb)) = (parts.next(), parts.next()) else {
@@ -956,6 +961,12 @@ impl Ctx {
                 }
                 self.draw();
                 self.reload_sessions();
+            }
+            "login.copy" => {
+                let command = ui::login_command(&self.lock());
+                if let Some(command) = command {
+                    self.host.copy(command);
+                }
             }
             "browse" => {
                 let who = self.lock().who();
