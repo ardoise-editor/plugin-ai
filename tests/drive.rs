@@ -490,13 +490,23 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     editor.press("browse", Value::Null);
     editor.hears("window/pickFile", "\"folder\":true");
     editor.shows("\"icon\":\"check\",\"label\":\"Home · ~\"");
-    editor.shows("Write what Claude has to do.");
+    editor.shows("What should Claude do?");
     editor.press(&format!("folder|{}", project.display()), Value::Null);
     editor.yes = false;
 
     // A new one takes up nothing.
     editor.press("new", Value::Null);
-    editor.shows("Write what Claude has to do.");
+    editor.shows("What should Claude do?");
+    editor.press("prompt", json!("being typed"));
+    editor.press("suggest|0", Value::Null);
+    editor.shows("\"text\":\"Explain this project\"");
+    editor.shows("Hello from the fake.");
+    editor.shows("\"value\":\"being typed\"");
+    editor.until("the end of the turn", |e| {
+        e.panel.contains("\"action\":\"send\"")
+    });
+    editor.press("new", Value::Null);
+    editor.shows("It works in /…/project · It will ask before acting.");
     editor.press("send", json!("hello new"));
     editor.shows("Hello from the fake.");
     let args = read(log.with_extension("args"));
@@ -631,7 +641,7 @@ fn a_conversation_with_another_agent() {
     assert_eq!(sent("initialize"), 0, "not started before it is picked");
     editor.press(&format!("folder|{}", project.display()), Value::Null);
     editor.press("account", json!("Tester"));
-    editor.shows("Write what Tester has to do.");
+    editor.shows("What should Tester do?");
     editor.shows("Tester decides by itself");
     editor.press("sessions", Value::Null);
     editor.shows("An old talk");
@@ -665,7 +675,7 @@ fn a_conversation_with_another_agent() {
     editor.until("the wait to be said", starting);
     editor.shows("setting|model");
     editor.until("the end of the wait", |e| !starting(e));
-    editor.shows("Write what Tester has to do.");
+    editor.shows("What should Tester do?");
     editor.press("setting|model", json!("M2"));
     editor.until("the model to be set", |_| sent("\"value\":\"m2\"") == 1);
     editor.press("send", json!("hello"));
@@ -747,7 +757,7 @@ fn a_conversation_with_another_agent() {
     editor.press("setting|mode", json!("YOLO"));
     editor.until("the mode", |_| sent("\"value\":\"yolo\"") == 1);
     editor.press("new", Value::Null);
-    editor.shows("Write what Tester has to do.");
+    editor.shows("What should Tester do?");
     editor.shows("\"selected\":\"ASK\"");
     let kept = read(data.join("settings.json"));
     assert!(kept.contains("\"model\": \"m2\""), "{kept}");
@@ -773,7 +783,7 @@ fn a_conversation_with_another_agent() {
     // Back to Claude: its modes are there, the agent is ended.
     editor.press("account", json!("Claude"));
     editor.shows("Ask before acting");
-    editor.shows("Write what Claude has to do.");
+    editor.shows("What should Claude do?");
 }
 
 #[test]
@@ -833,12 +843,12 @@ fn the_settings_of_an_agent_reach_the_chat() {
     editor.notify("settings/mode", json!({"draft": true}));
     chat(&mut editor);
     editor.press("account", json!("Codex"));
-    editor.shows("Write what Codex has to do.");
+    editor.shows("What should Codex do?");
     editor.until("it to be started", |_| {
         log.with_extension("acp").exists() && read(log.with_extension("acp")).contains("initialize")
     });
     editor.press("account", json!("Claude"));
-    editor.shows("Write what Claude has to do.");
+    editor.shows("What should Claude do?");
 
     // Turned off: no longer offered.
     page(&mut editor, "the page of Codex again");

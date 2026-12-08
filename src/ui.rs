@@ -77,12 +77,12 @@ fn select_width(options: &[String]) -> f32 {
     longest + 50.0
 }
 
-/// Nodes side by side, on as many rows as the room asks for: the editor does
-/// not wrap a row. `end` goes to the right of the first.
-fn flow(room: f32, nodes: Vec<(f32, Node)>, end: Option<(f32, Node)>) -> Node {
-    const BETWEEN: f32 = 6.0;
+const BETWEEN: f32 = 6.0;
+
+/// Nodes with their widths, on as many rows as the room asks for: the editor
+/// does not wrap a row. `kept`: what is left free at the end of the first.
+fn rows(room: f32, nodes: Vec<(f32, Node)>, kept: f32) -> Vec<Vec<Node>> {
     let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
-    let kept = end.as_ref().map_or(0.0, |(width, _)| width + BETWEEN);
     let mut left = room - kept;
     for (width, node) in nodes {
         if width > left && rows.last().is_some_and(|r| !r.is_empty()) {
@@ -94,10 +94,21 @@ fn flow(room: f32, nodes: Vec<(f32, Node)>, end: Option<(f32, Node)>) -> Node {
             row.push(node);
         }
     }
+    rows
+}
+
+/// The same one under the other; `end` goes to the right of the first.
+fn flow(room: f32, nodes: Vec<(f32, Node)>, end: Option<(f32, Node)>) -> Node {
+    let kept = end.as_ref().map_or(0.0, |(width, _)| width + BETWEEN);
+    let mut rows = rows(room, nodes, kept);
     if let Some((_, node)) = end {
         rows[0].extend([fill(), node]);
     }
     column(rows.into_iter().map(|r| row(r).spacing(BETWEEN))).spacing(BETWEEN)
+}
+
+fn centered(nodes: impl IntoIterator<Item = Node>) -> Node {
+    row([fill()].into_iter().chain(nodes).chain([fill()])).spacing(BETWEEN)
 }
 
 /// How far an agent goes without asking: the color of a dot by its mode.
@@ -242,7 +253,7 @@ fn conversation_bar(state: &State) -> [Node; 2] {
     menu.push(MenuItem::separator());
     menu.push(MenuItem::new(t!("ai.folder_browse"), "browse"));
     // What is left of the row, beside the folder and the pictos.
-    let left = (room - text_width(&place) - 148.0).clamp(80.0, 600.0);
+    let left = (room - text_width(&place) - 162.0).clamp(80.0, 600.0);
     let arrow = if state.sessions_open { "▴" } else { "▾" };
     let name = one_line(&title(state), left);
     let bar = row([
@@ -740,9 +751,8 @@ fn see_change(id: &str) -> Node {
         .with_label()
 }
 
-/// Buttons side by side, on as many rows as it takes.
-fn buttons_row(buttons: Vec<Node>, room: f32) -> Node {
-    let width = |node: &Node| match node {
+fn with_width(node: Node) -> (f32, Node) {
+    let width = match &node {
         Node::Button {
             label, icon, menu, ..
         } => {
@@ -752,11 +762,12 @@ fn buttons_row(buttons: Vec<Node>, room: f32) -> Node {
         }
         _ => 0.0,
     };
-    flow(
-        room,
-        buttons.into_iter().map(|b| (width(&b), b)).collect(),
-        None,
-    )
+    (width, node)
+}
+
+/// Buttons side by side, on as many rows as it takes.
+fn buttons_row(buttons: Vec<Node>, room: f32) -> Node {
+    flow(room, buttons.into_iter().map(with_width).collect(), None)
 }
 
 /// The room inside a card.
@@ -894,6 +905,53 @@ fn ask_card(state: &State, request: &Request, answers: &Answers, why: &str) -> N
     card(nodes).spacing(8.0)
 }
 
+/// What a new conversation may begin with.
+pub const SUGGESTIONS: [&str; 4] = [
+    "ai.suggest_explain",
+    "ai.suggest_bug",
+    "ai.suggest_tests",
+    "ai.suggest_review",
+];
+
+/// Nothing said yet: where and how the agent works, and ways to begin.
+fn beginning(state: &State) -> Vec<Node> {
+    let folder = state
+        .folder()
+        .map_or_else(String::new, |f| folders::brief(f, &state.home));
+    let place = t!("ai.empty_folder", folder = folder);
+    // Another agent: what it asks is said under its settings.
+    let how = (!state.is_acp()).then(|| match state.mode {
+        Mode::Ask => t!("ai.will_ask"),
+        Mode::AcceptEdits => t!("ai.will_edit"),
+        Mode::Plan => t!("ai.will_plan"),
+        Mode::Auto => t!("ai.will_auto"),
+        Mode::DontAsk => t!("ai.will_refuse"),
+        Mode::Bypass => t!("ai.will_bypass"),
+    });
+    let room = room(state);
+    let mut nodes = vec![
+        space(24.0),
+        centered([text(t!("ai.empty", agent = state.who())).style(TextStyle::Heading)]),
+    ];
+    match how {
+        Some(how) if text_width(&place) + text_width(&how) < room => {
+            nodes.push(centered([muted(format!("{place} · {how}"))]));
+        }
+        how => nodes.extend(
+            [Some(place), how]
+                .into_iter()
+                .flatten()
+                .map(|line| centered([muted(line)])),
+        ),
+    }
+    nodes.push(space(4.0));
+    let buttons = SUGGESTIONS.iter().enumerate().map(|(i, key)| {
+        with_width(button(t!(*key), format!("suggest|{i}")).button_style(ButtonStyle::Outline))
+    });
+    nodes.extend(rows(room, buttons.collect(), 0.0).into_iter().map(centered));
+    nodes
+}
+
 fn conversation(state: &State) -> Node {
     let entries = &state.chat.entries;
     let who = state.who();
@@ -906,13 +964,13 @@ fn conversation(state: &State) -> Node {
     }
     let mut nodes = Vec::new();
     if entries.is_empty() {
-        nodes.push(muted(if state.loading {
-            t!("ai.loading")
+        if state.loading {
+            nodes.push(muted(t!("ai.loading")));
         } else if state.chat.session.is_some() && !state.acp.unused {
-            t!("ai.resumed_empty")
+            nodes.push(muted(t!("ai.resumed_empty")));
         } else {
-            t!("ai.empty", agent = who)
-        }));
+            nodes.extend(beginning(state));
+        }
     }
     if first > 0 {
         nodes.push(muted(t!("ai.older_hidden", count = first)));

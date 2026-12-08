@@ -862,6 +862,20 @@ impl Ctx {
             }
             return;
         }
+        if let Some(index) = action.strip_prefix("suggest|") {
+            let key = index
+                .parse()
+                .ok()
+                .and_then(|i: usize| ui::SUGGESTIONS.get(i));
+            if let Some(key) = key {
+                // What is being typed is not what is sent: it stays.
+                let typed = self.lock().draft.clone();
+                self.send(&t!(*key));
+                self.lock().draft = typed;
+                self.draw();
+            }
+            return;
+        }
         if let Some(first) = action.strip_prefix("group|") {
             if let Ok(first) = first.parse() {
                 let mut state = self.lock();
