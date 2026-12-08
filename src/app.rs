@@ -230,6 +230,7 @@ impl Ctx {
             state.changes = Default::default();
             state.held.clear();
             state.chat = Chat::default();
+            state.sessions_open = false;
             state.loading = false;
             state.no_session();
             (old, marked)
@@ -848,6 +849,14 @@ impl Ctx {
             }
             return;
         }
+        if let Some(folder) = action.strip_prefix("folder|") {
+            let folders = self.lock().folders();
+            let offered = |f: &Path| f.display().to_string() == folder;
+            if let Some((_, folder)) = folders.into_iter().find(|(_, f)| offered(f)) {
+                self.pick_folder(folder);
+            }
+            return;
+        }
         if let Some(setting) = action.strip_prefix("setting|") {
             self.set_acp(setting, value.unwrap_or_default());
             return;
@@ -932,32 +941,31 @@ impl Ctx {
             "every" => {
                 {
                     let mut state = self.lock();
-                    state.every_folder = event.checked().unwrap_or(false);
+                    state.every_folder = value == Some("all");
                     state.save();
                 }
                 self.draw();
                 self.reload_sessions();
             }
-            "folder" => {
-                let Some(label) = value else { return };
-                let picked = if label == t!("ai.folder_browse") {
-                    let who = self.lock().who();
-                    self.host
-                        .pick_folder(t!("ai.folder_pick", agent = who))
-                        .ok()
-                        .flatten()
-                        .filter(|f| f.is_dir())
-                } else {
-                    let folders = self.lock().folders();
-                    folders
-                        .into_iter()
-                        .find(|(name, _)| name == label)
-                        .map(|(_, folder)| folder)
-                };
+            "browse" => {
+                let who = self.lock().who();
+                let picked = self
+                    .host
+                    .pick_folder(t!("ai.folder_pick", agent = who))
+                    .ok()
+                    .flatten()
+                    .filter(|f| f.is_dir());
                 match picked {
                     Some(folder) => self.pick_folder(folder),
                     None => self.draw(),
                 }
+            }
+            "sessions" => {
+                {
+                    let mut state = self.lock();
+                    state.sessions_open = !state.sessions_open;
+                }
+                self.draw();
             }
             "account" => {
                 let wanted = {
@@ -996,17 +1004,13 @@ impl Ctx {
                 }
             }
             "session" => {
-                let Some(label) = value else { return };
-                if label == t!("ai.new_conversation") {
-                    self.new_conversation();
-                    return;
-                }
                 let session = {
-                    let state = self.lock();
+                    let mut state = self.lock();
+                    state.sessions_open = false;
                     state
                         .sessions
                         .iter()
-                        .find(|s| ui::session_label(s, state.every_folder) == label)
+                        .find(|s| Some(s.id.as_str()) == value)
                         .filter(|s| state.chat.session.as_deref() != Some(s.id.as_str()))
                         .cloned()
                 };

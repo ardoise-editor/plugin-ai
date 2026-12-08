@@ -262,7 +262,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     let mut editor = Editor::start(&home, &data, &log);
     editor.notify("panel/opened", json!({"panel": "chat"}));
     // The home folder at first, whatever is open.
-    editor.shows("\"selected\":\"Home · ~\"");
+    editor.shows("\"icon\":\"check\",\"label\":\"Home · ~\"");
     editor.shows("Ask before acting");
     // A project added later, and a file opened, are offered.
     let elsewhere = root.join("elsewhere");
@@ -276,8 +276,17 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     editor.shows("Open files (x.rs) · ~/sub");
     editor.notify("event/fileClosed", json!({"path": home.join("sub/x.rs")}));
     editor.until("it to go", |e| !e.panel.contains("~/sub"));
-    editor.press("folder", json!(format!("Project · {}", project.display())));
+    editor.press(&format!("folder|{}", project.display()), Value::Null);
+    editor.press("sessions", Value::Null);
     editor.shows("An old question");
+    editor.press("every", json!("all"));
+    editor.shows("\"selected\":\"all\"");
+    editor.press("every", json!("here"));
+    editor.shows("\"selected\":\"here\"");
+    editor.press("sessions", Value::Null);
+    editor.until("the list to close", |e| {
+        !e.panel.contains("An old question")
+    });
 
     // The model of the settings is for the new conversations.
     editor.notify(
@@ -451,19 +460,9 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     editor.press("mode", json!("Ask before acting"));
 
     // A past conversation is read back, then taken up where it was.
-    let label = {
-        let page: Value = serde_json::from_str(&editor.panel).unwrap();
-        let options = page["children"][2]["children"][2]["options"].clone();
-        options
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|o| o.contains("aaaaaaaa"))
-            .unwrap()
-            .to_string()
-    };
-    editor.press("session", json!(label));
+    editor.press("sessions", Value::Null);
+    editor.shows("\"id\":\"aaaaaaaa-old\"");
+    editor.press("session", json!("aaaaaaaa-old"));
     editor.shows("\"text\":\"An old question\"");
     editor.press("send", json!("hello again"));
     editor.shows("Hello from the fake.");
@@ -478,20 +477,17 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
 
     // Another folder: asked first, as a conversation can't move.
     editor.heard.clear();
-    editor.press(
-        "folder",
-        json!(format!("Project · {}", elsewhere.display())),
-    );
+    editor.press(&format!("folder|{}", elsewhere.display()), Value::Null);
     editor.hears("window/confirm", "new conversation");
     editor.shows("\"text\":\"An old question\"");
     // Browsed to.
     editor.yes = true;
     editor.picked = json!(home);
-    editor.press("folder", json!("Browse…"));
+    editor.press("browse", Value::Null);
     editor.hears("window/pickFile", "\"folder\":true");
-    editor.shows("\"selected\":\"Home · ~\"");
+    editor.shows("\"icon\":\"check\",\"label\":\"Home · ~\"");
     editor.shows("Write what Claude has to do.");
-    editor.press("folder", json!(format!("Project · {}", project.display())));
+    editor.press(&format!("folder|{}", project.display()), Value::Null);
     editor.yes = false;
 
     // A new one takes up nothing.
@@ -614,11 +610,13 @@ fn a_conversation_with_another_agent() {
     editor.notify("panel/opened", json!({"panel": "chat"}));
     editor.shows("\"Tester\"");
     assert_eq!(sent("initialize"), 0, "not started before it is picked");
-    editor.press("folder", json!(format!("Project · {}", project.display())));
+    editor.press(&format!("folder|{}", project.display()), Value::Null);
     editor.press("account", json!("Tester"));
     editor.shows("Write what Tester has to do.");
     editor.shows("Tester decides by itself");
+    editor.press("sessions", Value::Null);
     editor.shows("An old talk");
+    editor.press("sessions", Value::Null);
 
     // A folder not trusted: no conversation is opened in it.
     editor.press("send", json!("hello"));
@@ -742,14 +740,9 @@ fn a_conversation_with_another_agent() {
 
     // A past conversation is said back; nothing follows from it.
     editor.heard.clear();
-    let label = {
-        let page: Value = serde_json::from_str(&editor.panel).unwrap();
-        let options = page["children"][2]["children"][2]["options"].clone();
-        let found = options.as_array().unwrap().iter().filter_map(Value::as_str);
-        let mut found = found.filter(|o| o.contains("An old talk"));
-        found.next().unwrap().to_string()
-    };
-    editor.press("session", json!(label));
+    editor.press("sessions", Value::Null);
+    editor.shows("An old talk");
+    editor.press("session", json!("old-one"));
     editor.shows("What was answered");
     editor.shows("\"text\":\"What was asked\"");
     for _ in 0..10 {

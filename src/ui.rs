@@ -11,6 +11,7 @@ use crate::agent::{Agent, Choice, Kind, Request, Session, ToolUse};
 use crate::changes;
 use crate::chat::{summary, Answers, Entry, ToolState};
 use crate::claude::protocol::Mode;
+use crate::folders;
 use crate::state::State;
 
 /// The pieces of the conversation drawn, the last ones.
@@ -45,10 +46,35 @@ fn room(state: &State) -> f32 {
     }
 }
 
+/// About the width of a text of the interface.
+fn text_width(text: &str) -> f32 {
+    let wide = |c: char| match c {
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | ' ' | '.' | ',' | ':' | '\'' | '|' | '/' => 4.2,
+        'm' | 'w' | '%' | '@' => 11.0,
+        c if c.is_uppercase() => 9.0,
+        c if c.is_ascii() || c.is_alphabetic() && (c as u32) < 0x2e80 => 7.0,
+        _ => 13.0,
+    };
+    text.chars().map(wide).sum()
+}
+
+/// On one line, no wider than `room`.
+fn one_line(text: &str, room: f32) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut line = visible(&line);
+    if text_width(&line) <= room {
+        return line;
+    }
+    while !line.is_empty() && text_width(&line) + 10.0 > room {
+        line.pop();
+    }
+    format!("{}…", line.trim_end())
+}
+
 /// About the width of a list, as wide as its longest option.
 fn select_width(options: &[String]) -> f32 {
-    let longest = options.iter().map(|o| o.chars().count()).max();
-    longest.unwrap_or_default() as f32 * 7.2 + 50.0
+    let longest = options.iter().map(|o| text_width(o)).fold(0.0, f32::max);
+    longest + 50.0
 }
 
 /// Nodes side by side, on as many rows as the room asks for: the editor does
@@ -162,9 +188,9 @@ fn cut(text: &str, most: usize) -> String {
     }
 }
 
-/// How a conversation is named in the list: when, what, which (and where,
-/// when those of every folder are listed). No two are the same.
-pub fn session_label(session: &Session, folders: bool) -> String {
+/// What a conversation says under its title: when, where (when those of
+/// every folder are listed) and which.
+fn session_note(session: &Session, folders: bool) -> String {
     let seconds = session
         .modified
         .duration_since(std::time::UNIX_EPOCH)
@@ -176,11 +202,92 @@ pub fn session_label(session: &Session, folders: bool) -> String {
         .filter(|_| folders)
         .map(|f| format!("{} · ", f.to_string_lossy()))
         .unwrap_or_default();
-    format!(
-        "{} · {folder}{} · {id}",
-        local_time(seconds),
-        cut(&session.title, 48)
+    format!("{} · {folder}{id}", local_time(seconds))
+}
+
+/// The title of the conversation shown.
+fn title(state: &State) -> String {
+    let id = state.chat.session.as_deref();
+    let listed = state.sessions.iter().find(|s| Some(s.id.as_str()) == id);
+    // Begun just now, not listed yet: what was asked first.
+    let asked = state.chat.entries.iter().find_map(|e| match e {
+        Entry::User(said) => Some(said),
+        _ => None,
+    });
+    match listed.map(|s| &s.title).or(asked) {
+        Some(title) if !title.trim().is_empty() => title.clone(),
+        _ => t!("ai.new_conversation").into_owned(),
+    }
+}
+
+/// Where the conversation is held, and which one it is; then the others,
+/// when they are asked for.
+fn conversation_bar(state: &State) -> [Node; 2] {
+    let room = room(state);
+    let here = state.folder();
+    let place = here.map_or_else(String::new, |f| folders::brief(f, &state.home));
+    let place = one_line(&place, 170.0);
+    let mut menu: Vec<MenuItem> = state
+        .folders()
+        .into_iter()
+        .map(|(name, folder)| {
+            let on = Some(folder.as_path()) == here;
+            MenuItem::new(name, format!("folder|{}", folder.display())).icon(if on {
+                "check"
+            } else {
+                "folder"
+            })
+        })
+        .collect();
+    menu.push(MenuItem::separator());
+    menu.push(MenuItem::new(t!("ai.folder_browse"), "browse"));
+    // What is left of the row, beside the folder and the pictos.
+    let left = (room - text_width(&place) - 148.0).clamp(80.0, 600.0);
+    let arrow = if state.sessions_open { "▴" } else { "▾" };
+    let name = one_line(&title(state), left);
+    let bar = row([
+        button(place, "")
+            .icon("folder")
+            .with_label()
+            .tooltip(here.map_or_else(String::new, |f| f.display().to_string()))
+            .dropdown(menu),
+        muted("›"),
+        button(format!("{name} {arrow}"), "sessions")
+            .button_style(ButtonStyle::Ghost)
+            .tooltip(t!("ai.conversations"))
+            .active(state.sessions_open),
+        fill(),
+        picto("ai.new_conversation", "new", "plus"),
+        picto("ai.reload", "reload", "refresh-cw"),
+    ])
+    .spacing(4.0);
+    if !state.sessions_open {
+        return [bar, space(0.0)];
+    }
+    let every = state.every_folder;
+    let rows = state
+        .sessions
+        .iter()
+        .map(|s| item(s.id.clone(), one_line(&s.title, room - 50.0)).note(session_note(s, every)));
+    let found = if state.sessions.is_empty() {
+        muted(t!("ai.no_conversation"))
+    } else {
+        let list = list("session", rows);
+        let list = match &state.chat.session {
+            Some(id) => list.selected(id.clone()),
+            None => list,
+        };
+        scroll(list).height((state.sessions.len() as f32 * 42.0).min(210.0))
+    };
+    let tabs = tabs(
+        "every",
+        [
+            item("here", t!("ai.this_folder")),
+            item("all", t!("ai.every_folder")),
+        ],
     )
+    .selected(if every { "all" } else { "here" });
+    [bar, card([column([tabs]).width(240.0), found]).spacing(6.0)]
 }
 
 fn tool_line(tool: &ToolUse, state: &ToolState, side: bool) -> Node {
@@ -656,49 +763,7 @@ fn usage(state: &State) -> Node {
 pub fn panel(state: &State) -> Node {
     let who = state.who();
     let [header, note] = session_bar(state);
-    let new = t!("ai.new_conversation").into_owned();
-    let mut options = vec![new.clone()];
-    let mut picked = new;
-    for session in &state.sessions {
-        let label = session_label(session, state.every_folder);
-        if state.chat.session.as_deref() == Some(session.id.as_str()) {
-            picked = label.clone();
-        }
-        options.push(label);
-    }
-    // Begun just now: not listed yet.
-    if let Some(id) = &state.chat.session {
-        if !state.sessions.iter().any(|s| &s.id == id) {
-            picked = t!(
-                "ai.current_conversation",
-                id = id.chars().take(8).collect::<String>()
-            )
-            .into_owned();
-            options.insert(1, picked.clone());
-        }
-    }
-    // The buttons first: a long title must not push them out of the panel.
-    let sessions = row([
-        picto("ai.new_conversation", "new", "plus"),
-        picto("ai.reload", "reload", "refresh-cw"),
-        select("session", options, Some(picked)),
-    ])
-    .spacing(4.0);
-    let boxes = checkbox("every", t!("ai.every_folder"), state.every_folder);
-    // Always a list: the home folder at first.
-    let folders = state.folders();
-    let here = folders
-        .iter()
-        .find(|(_, f)| Some(f.as_path()) == state.folder())
-        .map(|(name, _)| name.clone());
-    let place = select(
-        "folder",
-        folders
-            .into_iter()
-            .map(|(name, _)| name)
-            .chain([t!("ai.folder_browse").into_owned()]),
-        here,
-    );
+    let [place, sessions] = conversation_bar(state);
     let waiting = if state.chat.pending() > 0 {
         text(t!("ai.waiting_for_you", agent = who)).style(TextStyle::Error)
     } else {
@@ -738,9 +803,8 @@ pub fn panel(state: &State) -> Node {
     column([
         header,
         note,
-        sessions,
-        boxes,
         place,
+        sessions,
         conversation(state),
         changed_files(state),
         waiting,
@@ -756,6 +820,27 @@ pub fn panel(state: &State) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_does_not_fit_goes_to_the_next_row() {
+        let rows = |room: f32| {
+            let nodes = [100.0, 100.0, 100.0].map(|w| (w, space(0.0))).to_vec();
+            let Node::Column { children, .. } = flow(room, nodes, Some((50.0, space(1.0)))) else {
+                panic!("a column");
+            };
+            let count = |n: &Node| match n {
+                Node::Row { children, .. } => children.len(),
+                _ => 0,
+            };
+            children.iter().map(count).collect::<Vec<_>>()
+        };
+        // The last of the first row: what is at the right, after a filling.
+        assert_eq!(rows(1000.0), [5]);
+        assert_eq!(rows(270.0), [4, 1]);
+        assert_eq!(rows(120.0), [3, 1, 1]);
+        assert_eq!(one_line("a\n  b", 100.0), "a b");
+        assert!(text_width(&one_line(&"word ".repeat(40), 100.0)) <= 110.0);
+    }
 
     #[test]
     fn an_answer_that_says_how_far_it_goes_keeps_its_words() {

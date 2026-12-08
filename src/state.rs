@@ -152,6 +152,8 @@ pub struct State {
     pub draft: String,
     pub changes: Changes,
     pub changes_open: bool,
+    /// The list of the conversations is shown.
+    pub sessions_open: bool,
     /// When the last step ended: what is written after is of the next one.
     pub since: Option<SystemTime>,
     /// By command that runs: what the files it names held.
