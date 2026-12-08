@@ -60,6 +60,8 @@ pub enum Entry {
 #[derive(Debug, Default)]
 pub struct Chat {
     pub entries: Vec<Entry>,
+    /// What was done and is shown in full, by where it begins.
+    pub open: BTreeSet<usize>,
     /// The id of the conversation, once the assistant said it.
     pub session: Option<String>,
     /// The folder it is held in, once begun.

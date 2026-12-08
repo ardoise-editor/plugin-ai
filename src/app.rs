@@ -857,6 +857,16 @@ impl Ctx {
             }
             return;
         }
+        if let Some(first) = action.strip_prefix("group|") {
+            if let Ok(first) = first.parse() {
+                let mut state = self.lock();
+                if !state.chat.open.remove(&first) {
+                    state.chat.open.insert(first);
+                }
+            }
+            self.draw();
+            return;
+        }
         if let Some(setting) = action.strip_prefix("setting|") {
             self.set_acp(setting, value.unwrap_or_default());
             return;

@@ -845,7 +845,7 @@ impl Ctx {
             else {
                 return;
             };
-            *answer = Some(ui::choice_label(&choice, &request.choices));
+            *answer = Some(ui::choice_answer(&choice, &request.choices));
             (
                 state.acp.link.clone(),
                 state.acp.asks.remove(name),

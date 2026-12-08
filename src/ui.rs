@@ -290,24 +290,180 @@ fn conversation_bar(state: &State) -> [Node; 2] {
     [bar, card([column([tabs]).width(240.0), found]).spacing(6.0)]
 }
 
-fn tool_line(tool: &ToolUse, state: &ToolState, side: bool) -> Node {
-    let mark = match state {
-        ToolState::Running => "…",
-        ToolState::Done => "✓",
-        ToolState::Failed(_) => "✗",
-    };
-    let indent = if side { "↳ " } else { "" };
-    let line = muted(format!(
-        "{indent}{mark} {}  {}",
-        tool.name,
-        visible(&summary(tool))
-    ));
-    match state {
-        ToolState::Failed(why) if !why.is_empty() => {
-            column([line, text(cut(&visible(why), 300)).style(TextStyle::Error)]).spacing(2.0)
+/// Something the agent did, and what was answered when it asked.
+struct Act<'a> {
+    tool: &'a ToolUse,
+    /// None: only the permission is known.
+    state: Option<&'a ToolState>,
+    side: bool,
+    answer: Option<&'a str>,
+}
+
+/// Whether an entry is drawn with those around it, as what was done.
+fn is_act(entry: &Entry) -> bool {
+    matches!(
+        entry,
+        Entry::Tool { .. }
+            | Entry::Ask {
+                answer: Some(_),
+                ..
+            }
+    )
+}
+
+/// What entries that follow each other did: a permission goes with its tool.
+fn acts(entries: &[Entry]) -> Vec<Act<'_>> {
+    let mut acts: Vec<Act> = Vec::new();
+    for entry in entries {
+        match entry {
+            Entry::Tool { tool, state, side } => acts.push(Act {
+                tool,
+                state: Some(state),
+                side: *side,
+                answer: None,
+            }),
+            Entry::Ask {
+                request, answer, ..
+            } => {
+                let answer = answer.as_deref();
+                let known = acts.iter_mut().rev().find(|a| a.tool.id == request.tool.id);
+                match known {
+                    Some(act) => act.answer = answer,
+                    None => acts.push(Act {
+                        tool: &request.tool,
+                        state: None,
+                        side: false,
+                        answer,
+                    }),
+                }
+            }
+            _ => {}
         }
-        _ => line,
     }
+    acts
+}
+
+/// An answer as a pill; a rule, which is long, is only said to be one.
+fn answer_pill(answer: &str) -> (String, Tone) {
+    let always = t!("ai.always_allowed");
+    if answer == t!("ai.denied") {
+        (answer.into(), Tone::Warn)
+    } else if answer == always || is_rule(answer) {
+        (always.into_owned(), Tone::Good)
+    } else {
+        (cut(answer, 24), Tone::Quiet)
+    }
+}
+
+fn is_rule(answer: &str) -> bool {
+    answer.starts_with(&format!("{} : ", t!("ai.always")))
+}
+
+/// `pill`: its answer is said here, not above. `folder`: that of the
+/// conversation, left out of the paths.
+fn act_line(act: &Act, pill: bool, folder: &str) -> Node {
+    let mark = match act.state {
+        Some(ToolState::Running) => "…",
+        Some(ToolState::Failed(_)) => "✗",
+        Some(ToolState::Done) | None => "✓",
+    };
+    let indent = if act.side { "↳ " } else { "" };
+    let what = visible(&summary(act.tool));
+    let what = what.strip_prefix(folder).unwrap_or(&what).to_string();
+    // A command says it all; a file does not say what was done of it.
+    let what = if act.tool.kind == Kind::Command && !what.is_empty() {
+        what
+    } else {
+        format!("{} {what}", visible(&act.tool.name))
+    };
+    let mut line = vec![muted(format!("{indent}{mark}")), column([mono(what)])];
+    if let Some(answer) = act.answer.filter(|_| pill) {
+        let (text, tone) = answer_pill(answer);
+        line.push(badge(text, tone));
+    }
+    let mut lines = vec![row(line).spacing(6.0).top()];
+    if let Some(rule) = act.answer.filter(|a| is_rule(a)) {
+        lines.push(muted(rule));
+    }
+    let denied = act.answer == Some(t!("ai.denied").as_ref());
+    match act.state {
+        Some(ToolState::Failed(why)) if !why.is_empty() && !denied => {
+            lines.push(text(cut(&visible(why), 300)).style(TextStyle::Error));
+        }
+        _ => {}
+    }
+    column(lines).spacing(2.0)
+}
+
+/// What was done between two things said, on one line that opens. `first`:
+/// where it begins in the conversation.
+fn work(entries: &[Entry], first: usize, open: bool, room: f32, folder: &str) -> Node {
+    let acts = acts(entries);
+    if let [act] = acts.as_slice() {
+        return act_line(act, true, folder);
+    }
+    let count = acts.len();
+    let label = if acts.iter().all(|a| a.tool.kind == Kind::Command) {
+        t!("ai.commands", count = count)
+    } else {
+        t!("ai.actions", count = count)
+    };
+    let mut names: Vec<String> = Vec::new();
+    for act in &acts {
+        let command = act
+            .tool
+            .command()
+            .filter(|_| act.tool.kind == Kind::Command);
+        let name = command
+            .as_deref()
+            .and_then(|c| c.split_whitespace().next())
+            .unwrap_or(&act.tool.name);
+        let name = cut(&visible(name), 20);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let is =
+        |wanted: fn(&ToolState) -> bool| acts.iter().filter(move |a| a.state.is_some_and(wanted));
+    let running = is(|s| *s == ToolState::Running).count() > 0;
+    let failed = is(|s| matches!(s, ToolState::Failed(_))).count();
+    let end = if running {
+        t!("ai.actions_running")
+    } else if failed == 0 && room < 420.0 {
+        "✓".into()
+    } else if failed == 0 {
+        t!("ai.actions_done")
+    } else {
+        "".into()
+    };
+    // One pill: what went wrong first, else the answer they all had.
+    let mut answers = acts.iter().filter_map(|a| a.answer).map(answer_pill);
+    let pill = if failed > 0 {
+        Some((
+            t!("ai.actions_failed", count = failed).into_owned(),
+            Tone::Warn,
+        ))
+    } else {
+        answers.next().filter(|one| answers.all(|a| a == *one))
+    };
+    let beside = pill
+        .as_ref()
+        .map_or(0.0, |(text, _)| text_width(text) + 20.0);
+    let left = room - text_width(&label) - text_width(&end) - beside - 60.0;
+    let names = one_line(&format!("· {}", names.join(", ")), left.max(40.0));
+    let same = failed == 0 && pill.is_some();
+    let mut head = tree_item("all", label)
+        .detail(format!("{names} {end}"))
+        .expandable()
+        .expanded(open);
+    if let Some((text, tone)) = pill {
+        head = head.status(text, tone);
+    }
+    let mut nodes = vec![tree(format!("group|{first}"), [head])];
+    if open {
+        nodes.extend(acts.iter().map(|act| act_line(act, !same, folder)));
+    }
+    column(nodes).spacing(4.0)
 }
 
 /// What a permission would not ask again, in words.
@@ -362,6 +518,21 @@ pub fn choice_label(choice: &Choice, all: &[Choice]) -> String {
         }
         _ => visible(&choice.name),
     }
+}
+
+/// The answer given, as it is told afterwards.
+pub fn choice_answer(choice: &Choice, all: &[Choice]) -> String {
+    let label = choice_label(choice, all);
+    for (asked, answered) in [
+        ("ai.allow", "ai.allowed"),
+        ("ai.deny", "ai.denied"),
+        ("ai.allow_always", "ai.always_allowed"),
+    ] {
+        if label == t!(asked) {
+            return t!(answered).into_owned();
+        }
+    }
+    label
 }
 
 /// What a tool asks to do, in full.
@@ -577,7 +748,15 @@ fn ask_card(request: &Request, answers: &Answers, why: &str, who: &str) -> Node 
 fn conversation(state: &State) -> Node {
     let entries = &state.chat.entries;
     let who = state.who();
-    let first = entries.len().saturating_sub(SHOWN);
+    let room = room(state);
+    let folder = state
+        .folder()
+        .map_or_else(String::new, |f| format!("{}/", f.display()));
+    let mut first = entries.len().saturating_sub(SHOWN);
+    // What was done together stays so.
+    while first > 0 && first < entries.len() && is_act(&entries[first - 1]) {
+        first -= 1;
+    }
     let mut nodes = Vec::new();
     if entries.is_empty() {
         nodes.push(muted(if state.loading {
@@ -591,36 +770,41 @@ fn conversation(state: &State) -> Node {
     if first > 0 {
         nodes.push(muted(t!("ai.older_hidden", count = first)));
     }
-    for (i, entry) in entries.iter().enumerate().skip(first) {
+    let mut i = first;
+    while let Some(entry) = entries.get(i) {
+        let begin = i;
+        i += entries[i..].iter().take_while(|e| is_act(e)).count();
+        if i > begin {
+            let open = state.chat.open.contains(&begin);
+            nodes.push(work(&entries[begin..i], begin, open, room, &folder));
+            continue;
+        }
+        i += 1;
         nodes.push(match entry {
-            Entry::User(said) => {
-                column([space(4.0), heading(t!("ai.you")), text(said.clone())]).spacing(2.0)
-            }
+            Entry::User(said) => column([
+                space(4.0),
+                text(t!("ai.you")).style(TextStyle::Caption),
+                text(said.clone()),
+            ])
+            .spacing(2.0),
             Entry::Answer {
                 text: said,
                 writing,
             } => {
-                let mut parts = vec![markdown(said.clone())];
+                let mut parts = vec![column([markdown(said.clone())])];
                 if !writing {
-                    parts.push(row([
-                        fill(),
-                        picto("ai.copy", &format!("copy:{i}"), "copy"),
-                    ]));
+                    parts.push(picto("ai.copy", &format!("copy:{begin}"), "copy"));
                 }
-                column(parts).spacing(2.0)
+                row(parts).top()
             }
-            Entry::Tool { tool, state, side } => tool_line(tool, state, *side),
             Entry::Ask {
                 request,
                 answers,
                 why,
                 answer: None,
             } => ask_card(request, answers, why, &who),
-            Entry::Ask {
-                request,
-                answer: Some(answer),
-                ..
-            } => muted(format!("🔒 {} — {answer}", visible(&request.tool.name))),
+            // Drawn with what was done.
+            Entry::Tool { .. } | Entry::Ask { .. } => space(0.0),
             Entry::Login { why, logins } => login_card(why, logins, &who),
             Entry::Error(said) => text(said.clone()).style(TextStyle::Error),
         });
@@ -820,6 +1004,52 @@ pub fn panel(state: &State) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_done_is_one_line_that_opens() {
+        let used =
+            |id: &str, name: &str, input: Value| crate::claude::protocol::tool(id, name, &input);
+        let ran = |id: &str, command: &str, state| Entry::Tool {
+            tool: used(id, "Bash", serde_json::json!({"command": command})),
+            state,
+            side: false,
+        };
+        let answered = |id: &str, answer: &str| Entry::Ask {
+            request: Request {
+                tool: used(id, "Bash", Value::Null),
+                ..Request::default()
+            },
+            answers: Answers::default(),
+            why: String::new(),
+            answer: Some(answer.into()),
+        };
+        let drawn = |entries: &[Entry], open| {
+            serde_json::to_string(&work(entries, 3, open, 900.0, "/a/")).unwrap()
+        };
+        let always = t!("ai.always_allowed").into_owned();
+        let mut entries = vec![
+            ran("a", "grep -n x", ToolState::Done),
+            answered("a", &always),
+            ran("b", "sed -n 1p", ToolState::Done),
+            answered("b", &always),
+        ];
+        let closed = drawn(&entries, false);
+        for part in ["group|3", "2 commands", "grep, sed", "done", &always] {
+            assert!(closed.contains(part), "{part}: {closed}");
+        }
+        assert!(!closed.contains("sed -n 1p"), "{closed}");
+        assert!(drawn(&entries, true).contains("sed -n 1p"));
+        // What went wrong is seen without opening, and why once open.
+        entries.push(ran("c", "cat x", ToolState::Failed("No such file".into())));
+        assert!(drawn(&entries, false).contains("1 failed"));
+        assert!(drawn(&entries, true).contains("No such file"));
+        // Alone, it needs no line above it.
+        let one = drawn(&entries[..2], false);
+        assert!(
+            one.contains("grep -n x") && !one.contains("group|"),
+            "{one}"
+        );
+    }
 
     #[test]
     fn what_does_not_fit_goes_to_the_next_row() {

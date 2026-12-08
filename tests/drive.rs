@@ -347,7 +347,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     assert_eq!(opened["line"], 1);
     assert_eq!(read(project.join("notes.txt")), "after\n");
     editor.shows("Changed files (1)");
-    editor.shows("🔒 Edit — allowed");
+    editor.shows("\"text\":\"allowed\"");
     // The status line got the model and the limits heard.
     editor.until("the status line", |e| {
         let screen = e.status.as_ref().map(Value::to_string).unwrap_or_default();
@@ -370,7 +370,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     assert_eq!(last, ["edit again", ""], "{:?}", editor.drafts);
     editor.press("ask|req-1|why", json!("not now"));
     editor.press("ask|req-1|deny", Value::Null);
-    editor.shows("🔒 Edit — denied");
+    editor.shows("\"text\":\"denied\"");
     editor.until("the end of the turn", |e| {
         e.panel.contains("\"action\":\"send\"")
     });
@@ -680,7 +680,7 @@ fn a_conversation_with_another_agent() {
         base["text"], "first\nbefore\n",
         "a piece was said: the whole is found"
     );
-    editor.shows("🔒 edit — Allow");
+    editor.shows("\"text\":\"allowed\"");
     editor.shows("Changed files (1)");
     editor.until("the end of the turn", idle);
 
@@ -690,7 +690,7 @@ fn a_conversation_with_another_agent() {
     editor.until("the question", |e| e.panel.contains("|choose|2"));
     let deny = asked(&editor, 2);
     editor.press(&deny, Value::Null);
-    editor.shows("🔒 edit — Deny");
+    editor.shows("\"text\":\"denied\"");
     editor.until("the end of the turn", idle);
     assert_eq!(read(project.join("notes.txt")), "before\n");
 
