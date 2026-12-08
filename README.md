@@ -1,6 +1,6 @@
 # AI — an Ardoise Editor plugin
 
-[Claude Code](https://code.claude.com) in a panel at the right of [Ardoise Editor](https://github.com/ardoise-editor/ardoise) (2.18+). It runs your `claude` command, with your accounts, settings and usage: nothing of them is read by the plugin to log in. Other agents, with other models, can take its place: see [Other agents](#other-agents).
+[Claude Code](https://code.claude.com) in a panel at the right of [Ardoise Editor](https://github.com/ardoise-editor/ardoise) (2.20+). It runs your `claude` command, with your accounts, settings and usage: nothing of them is read by the plugin to log in. Other agents, with other models, can take its place: see [Other agents](#other-agents).
 
 ## The chat
 

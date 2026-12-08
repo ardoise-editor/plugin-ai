@@ -924,7 +924,7 @@ impl Ctx {
             "follow" => {
                 {
                     let mut state = self.lock();
-                    state.follow = event.checked().unwrap_or(true);
+                    state.follow = event.checked().unwrap_or(!state.follow);
                     state.save();
                 }
                 self.draw();

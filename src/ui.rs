@@ -36,6 +36,89 @@ fn picto(key: &str, action: &str, icon: &str) -> Node {
         .icon(icon)
 }
 
+/// The room of the panel, in pixels: the status line says how many of its
+/// columns it has (a panel at the right, until it is known).
+fn room(state: &State) -> f32 {
+    match state.status_cols {
+        0 => 350.0,
+        cols => f32::from(cols) * 7.8 + 20.0,
+    }
+}
+
+/// About the width of a list, as wide as its longest option.
+fn select_width(options: &[String]) -> f32 {
+    let longest = options.iter().map(|o| o.chars().count()).max();
+    longest.unwrap_or_default() as f32 * 7.2 + 50.0
+}
+
+/// Nodes side by side, on as many rows as the room asks for: the editor does
+/// not wrap a row. `end` goes to the right of the first.
+fn flow(room: f32, nodes: Vec<(f32, Node)>, end: Option<(f32, Node)>) -> Node {
+    const BETWEEN: f32 = 6.0;
+    let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
+    let kept = end.as_ref().map_or(0.0, |(width, _)| width + BETWEEN);
+    let mut left = room - kept;
+    for (width, node) in nodes {
+        if width > left && rows.last().is_some_and(|r| !r.is_empty()) {
+            rows.push(Vec::new());
+            left = room;
+        }
+        left -= width + BETWEEN;
+        if let Some(row) = rows.last_mut() {
+            row.push(node);
+        }
+    }
+    if let Some((_, node)) = end {
+        rows[0].extend([fill(), node]);
+    }
+    column(rows.into_iter().map(|r| row(r).spacing(BETWEEN))).spacing(BETWEEN)
+}
+
+/// How far an agent goes without asking: the color of a dot by its mode.
+const ASKS: &str = "#4ec977";
+const READS: &str = "#5aa7ff";
+const EDITS: &str = "#f0b429";
+const ALL: &str = "#f2555a";
+const UNKNOWN: &str = "#8a8f9c";
+
+fn mode_color(mode: Mode) -> &'static str {
+    match mode {
+        // What is not allowed already is refused.
+        Mode::Ask | Mode::DontAsk => ASKS,
+        Mode::Plan => READS,
+        Mode::AcceptEdits | Mode::Auto => EDITS,
+        Mode::Bypass => ALL,
+    }
+}
+
+/// A mode of another agent: what it lets through is known by its name only.
+fn agent_mode_color(value: &str) -> &'static str {
+    let value = value.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| value.contains(w));
+    if has(&["yolo", "bypass", "full", "danger"]) {
+        ALL
+    } else if has(&["edit", "auto"]) {
+        EDITS
+    } else if has(&["plan", "read"]) {
+        READS
+    } else if has(&["ask", "default"]) {
+        ASKS
+    } else {
+        UNKNOWN
+    }
+}
+
+fn dot(color: &str) -> Node {
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><circle cx='4' cy='4' r='4' fill='{color}'/></svg>"
+    );
+    let image = Node::Image {
+        svg,
+        height: Some(8.0),
+    };
+    column([image]).width(8.0)
+}
+
 /// A text as it is, so that nothing in it hides: control characters and
 /// those that turn the reading order are written out.
 pub fn visible(text: &str) -> String {
@@ -478,38 +561,82 @@ fn changed_files(state: &State) -> Node {
     column(nodes).spacing(2.0)
 }
 
-/// What another agent offers to set (its model first), and that it decides
-/// when to ask.
-fn agent_settings(state: &State) -> Node {
-    let mut settings: Vec<_> = state
-        .acp
-        .settings
-        .iter()
-        .filter(|s| s.values.len() > 1)
-        .collect();
-    settings.sort_by_key(|s| s.category != "model");
-    let mut nodes: Vec<Node> = settings
-        .into_iter()
-        .map(|s| {
-            let labels = s.values.iter().map(|(_, label)| label.clone());
-            row([
-                muted(match s.category.as_str() {
-                    "model" => t!("ai.model").into_owned(),
-                    "mode" => t!("ai.mode").into_owned(),
-                    _ => visible(&s.name),
-                }),
-                select(format!("setting|{}", s.id), labels, s.label()),
-            ])
-            .spacing(6.0)
-        })
-        .collect();
-    if state.acp.connecting == Some(state.generation) {
-        nodes.push(muted(t!("ai.connecting", agent = state.who())));
-    } else if nodes.is_empty() && !state.acp.open {
-        nodes.push(button(t!("ai.connect"), "connect").button_style(ButtonStyle::Outline));
+/// Who the conversation is with, its model and how it asks, and whether the
+/// files it changes are followed; then what there is to know of it.
+fn session_bar(state: &State) -> [Node; 2] {
+    let room = room(state);
+    let who = state.who();
+    let mut nodes = Vec::new();
+    // `color`: that of the dot of a mode.
+    let mut add =
+        |id: String, options: Vec<String>, picked: Option<String>, color: Option<&str>| {
+            let mark = if color.is_some() { 14.0 } else { 0.0 };
+            let width = select_width(&options);
+            let mut list = select(id, options, picked);
+            if width > room - mark {
+                list = list.width(room - mark);
+            }
+            let width = width.min(room - mark) + mark;
+            nodes.push(match color {
+                Some(color) => (width, row([dot(color), list]).spacing(6.0)),
+                None => (width, list),
+            });
+        };
+    add(
+        "account".into(),
+        state.agents.iter().map(Agent::label).collect(),
+        state.agent().map(Agent::label),
+        None,
+    );
+    let mut note = space(0.0);
+    if state.is_acp() {
+        let mut settings: Vec<_> = state
+            .acp
+            .settings
+            .iter()
+            .filter(|s| s.values.len() > 1)
+            .collect();
+        settings.sort_by_key(|s| match s.category.as_str() {
+            "model" => 0,
+            "mode" => 1,
+            _ => 2,
+        });
+        let unknown = settings.is_empty() && !state.acp.open;
+        for s in settings {
+            let color = (s.category == "mode").then(|| agent_mode_color(&s.current));
+            add(
+                format!("setting|{}", s.id),
+                s.values.iter().map(|(_, label)| label.clone()).collect(),
+                s.label(),
+                color,
+            );
+        }
+        if state.acp.connecting == Some(state.generation) {
+            note = muted(t!("ai.connecting", agent = who));
+        } else {
+            note = muted(t!("ai.agent_decides", agent = who));
+            if unknown {
+                let show = button(t!("ai.connect"), "connect").button_style(ButtonStyle::Outline);
+                nodes.push((170.0, show));
+            }
+        }
+    } else {
+        add(
+            "mode".into(),
+            Mode::ALL.map(|m| t!(m.key()).into_owned()).to_vec(),
+            Some(t!(state.mode.key()).into_owned()),
+            Some(mode_color(state.mode)),
+        );
+        if state.mode == Mode::Bypass {
+            note = text(t!("ai.bypass_warning")).style(TextStyle::Error);
+        }
     }
-    nodes.push(muted(t!("ai.agent_decides", agent = state.who())));
-    column(nodes).spacing(4.0)
+    let follow = button(t!("ai.follow_short"), "follow")
+        .icon("eye")
+        .with_label()
+        .tooltip(t!("ai.follow", agent = who))
+        .active(state.follow);
+    [flow(room, nodes, Some((90.0, follow))), note]
 }
 
 /// How full the conversation is, and what it cost.
@@ -528,26 +655,7 @@ fn usage(state: &State) -> Node {
 
 pub fn panel(state: &State) -> Node {
     let who = state.who();
-    let acp = state.is_acp();
-    let mut top = vec![select(
-        "account",
-        state.agents.iter().map(Agent::label),
-        state.agent().map(Agent::label),
-    )];
-    if !acp {
-        let modes = Mode::ALL.map(|m| t!(m.key()).into_owned());
-        top.push(select(
-            "mode",
-            modes,
-            Some(t!(state.mode.key()).into_owned()),
-        ));
-    }
-    let header = row(top).spacing(6.0);
-    let warning = match state.mode {
-        _ if acp => agent_settings(state),
-        Mode::Bypass => text(t!("ai.bypass_warning")).style(TextStyle::Error),
-        _ => space(0.0),
-    };
+    let [header, note] = session_bar(state);
     let new = t!("ai.new_conversation").into_owned();
     let mut options = vec![new.clone()];
     let mut picked = new;
@@ -576,11 +684,7 @@ pub fn panel(state: &State) -> Node {
         select("session", options, Some(picked)),
     ])
     .spacing(4.0);
-    let boxes = row([
-        checkbox("follow", t!("ai.follow", agent = who), state.follow),
-        checkbox("every", t!("ai.every_folder"), state.every_folder),
-    ])
-    .spacing(12.0);
+    let boxes = checkbox("every", t!("ai.every_folder"), state.every_folder);
     // Always a list: the home folder at first.
     let folders = state.folders();
     let here = folders
@@ -619,13 +723,21 @@ pub fn panel(state: &State) -> Node {
             screen.height = Some(*height);
             Node::Screen(Box::new(screen))
         }
-        None if acp => usage(state),
-        None => space(0.0),
+        // Nothing to say: it still tells the room there is.
+        None => {
+            let screen = Screen {
+                id: "status".into(),
+                size: (1, state.status_cols),
+                height: Some(1),
+                ..Screen::default()
+            };
+            Node::Screen(Box::new(screen))
+        }
     };
     // Always as many children: the field keeps the keyboard.
     column([
         header,
-        warning,
+        note,
         sessions,
         boxes,
         place,
@@ -635,7 +747,7 @@ pub fn panel(state: &State) -> Node {
         editor("prompt", state.draft.clone(), "")
             .on_submit("send")
             .height(78.0),
-        row([send, muted(t!("ai.enter_hint"))]).spacing(8.0),
+        row([send, muted(t!("ai.enter_hint")), usage(state)]).spacing(8.0),
         status,
     ])
     .spacing(6.0)
