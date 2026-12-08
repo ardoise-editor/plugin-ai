@@ -1166,13 +1166,13 @@ fn usage(state: &State) -> Option<(f32, Node)> {
         70..=89 => EDITS,
         _ => ALL,
     };
-    let full = percent.min(100) as f32 * 0.4;
+    let full = percent.min(100) as f32 * 0.39;
     let svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 4'><rect width='40' height='4' rx='2' fill='{UNKNOWN}' fill-opacity='0.5'/><rect width='{full}' height='4' rx='2' fill='{color}'/></svg>"
+"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 6'><rect x='.5' y='.5' width='39' height='5' rx='2.5' fill='none' stroke='{UNKNOWN}'/><rect x='.5' y='.5' width='{full}' height='5' rx='2.5' fill='{color}'/></svg>"
     );
     let gauge = Node::Image {
         svg,
-        height: Some(4.0),
+        height: Some(6.0),
     };
     let mut said = format!("{percent} %");
     if chat.total_cost() > 0.0 {
