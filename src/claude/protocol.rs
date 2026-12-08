@@ -4,6 +4,8 @@
 
 use serde_json::{json, Value};
 
+use crate::agent::{Event, Kind, Limits, Request, ToolUse, Window};
+
 /// How Claude asks before it acts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -124,79 +126,19 @@ pub fn words(line: &str) -> Vec<String> {
     out
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ToolUse {
-    pub id: String,
-    pub name: String,
-    pub input: Value,
-}
-
-/// A permission asked: a tool that waits.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Request {
-    pub id: String,
-    pub tool: String,
-    pub input: Value,
-    pub description: String,
-    /// What would not be asked again, as Claude Code offers it.
-    pub suggestions: Vec<Value>,
-}
-
-/// A window of the usage limits: how much is used (0 to 100) and when it
-/// starts again (seconds since 1970).
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Window {
-    pub used_percentage: f64,
-    pub resets_at: i64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Limits {
-    pub five_hour: Option<Window>,
-    pub seven_day: Option<Window>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Event {
-    Init {
-        session: String,
-        model: String,
-        mode: Option<Mode>,
-    },
-    /// The permission mode changed.
-    ModeChanged(Mode),
-    /// A piece of the text being written.
-    Delta(String),
-    /// A whole block of an answer: a text, or tools to use. `side`: of an
-    /// agent Claude started.
-    Said {
-        text: Option<String>,
-        tools: Vec<ToolUse>,
-        /// The size of the conversation, in tokens.
-        context: Option<u64>,
-        side: bool,
-    },
-    ToolResult {
-        id: String,
-        error: bool,
-        text: String,
-        /// What the tool gives besides its text (the file before its edit).
-        data: Value,
-    },
-    Ask(Request),
-    AskCancelled(String),
-    Limits(Limits),
-    /// The end of a turn.
-    Done {
-        error: bool,
-        text: String,
-        cost: Option<f64>,
-        context_window: Option<u64>,
-    },
-    /// A control request of the plugin was refused.
-    Refused(String),
-    /// A control request the plugin doesn't know: it must be answered.
-    Unknown(String),
+/// A tool Claude uses, with what the plugin has to know of it.
+pub fn tool(id: &str, name: &str, input: &Value) -> ToolUse {
+    ToolUse {
+        id: id.into(),
+        name: name.into(),
+        kind: match name {
+            "Bash" => Kind::Command,
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Kind::Write,
+            _ => Kind::Other,
+        },
+        title: String::new(),
+        input: input.clone(),
+    }
 }
 
 fn text_of(content: &Value) -> String {
@@ -260,10 +202,9 @@ pub fn parse(line: &str) -> Vec<Event> {
             let tools = blocks
                 .iter()
                 .filter(|b| b["type"] == "tool_use")
-                .map(|b| ToolUse {
-                    id: b["id"].as_str().unwrap_or_default().into(),
-                    name: b["name"].as_str().unwrap_or_default().into(),
-                    input: b["input"].clone(),
+                .map(|b| {
+                    let said = |key: &str| b[key].as_str().unwrap_or_default();
+                    tool(said("id"), said("name"), &b["input"])
                 })
                 .collect();
             let usage = &v["message"]["usage"];
@@ -295,6 +236,7 @@ pub fn parse(line: &str) -> Vec<Event> {
                 error: b["is_error"].as_bool().unwrap_or(false),
                 text: text_of(&b["content"]),
                 data: v["tool_use_result"].clone(),
+                diffs: Vec::new(),
             })
             .collect(),
         "control_request" => {
@@ -303,16 +245,21 @@ pub fn parse(line: &str) -> Vec<Event> {
             if r["subtype"] != "can_use_tool" {
                 return vec![Event::Unknown(id)];
             }
-            vec![Event::Ask(Request {
+            vec![Event::Ask(Box::new(Request {
                 id,
-                tool: r["tool_name"].as_str().unwrap_or_default().into(),
-                input: r["input"].clone(),
+                tool: tool(
+                    r["tool_use_id"].as_str().unwrap_or_default(),
+                    r["tool_name"].as_str().unwrap_or_default(),
+                    &r["input"],
+                ),
                 description: r["description"].as_str().unwrap_or_default().into(),
                 suggestions: r["permission_suggestions"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default(),
-            })]
+                choices: Vec::new(),
+                diffs: Vec::new(),
+            }))]
         }
         "control_cancel_request" => vec![Event::AskCancelled(said("request_id"))],
         "control_response" if v["response"]["subtype"] == "error" => vec![Event::Refused(
@@ -433,16 +380,16 @@ mod tests {
         );
         let Event::Ask(request) = ask else { panic!() };
         assert_eq!(
-            (request.tool.as_str(), request.suggestions.len()),
+            (request.tool.name.as_str(), request.suggestions.len()),
             ("Bash", 1)
         );
-        let yes = allow("r1", &request.input, Vec::new());
+        let yes = allow("r1", &request.tool.input, Vec::new());
         assert_eq!(yes["response"]["response"]["behavior"], "allow");
         assert_eq!(yes["response"]["response"]["updatedInput"]["command"], "ls");
         assert!(yes["response"]["response"]
             .get("updatedPermissions")
             .is_none());
-        let always = allow("r1", &request.input, request.suggestions.clone());
+        let always = allow("r1", &request.tool.input, request.suggestions.clone());
         assert_eq!(
             always["response"]["response"]["updatedPermissions"][0]["type"],
             "setMode"

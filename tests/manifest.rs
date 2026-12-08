@@ -25,7 +25,7 @@ fn the_manifest_is_good_with_a_panel_at_the_right() {
 fn every_word_is_said_in_every_language() {
     let commands = ["show", "new", "stop", "send_file", "send_lines"];
     let mut used = BTreeSet::new();
-    for dir in ["src", "src/claude"] {
+    for dir in ["src", "src/acp", "src/app", "src/claude"] {
         for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|e| e != "rs") {

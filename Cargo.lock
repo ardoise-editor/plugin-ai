@@ -29,14 +29,15 @@ dependencies = [
  "rust-i18n",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "vt100",
 ]
 
 [[package]]
 name = "ardoise-plugin"
-version = "0.19.0"
-source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.19.0#9b4f96394c094d7ff59c4d2ce63a3fa888332075"
+version = "0.22.0"
+source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.22.0#c0e9cc81d18b4c692319cfa4e140dcf82946a2bd"
 dependencies = [
  "serde",
  "serde_json",
@@ -472,6 +473,15 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
 ]
 
 [[package]]

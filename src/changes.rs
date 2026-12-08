@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::claude::protocol::ToolUse;
+use crate::agent::{Diff, Kind, Request, ToolUse};
 
 /// The most a file holds to be opened and compared.
 pub const MOST: u64 = 2 * 1024 * 1024;
@@ -34,11 +34,6 @@ pub struct Changes {
     pub files: BTreeMap<PathBuf, Before>,
 }
 
-/// The tools that write a file themselves.
-pub fn writes(tool: &str) -> bool {
-    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
-}
-
 /// The first line a patch changes, from 1.
 fn first_line(patch: &Value) -> Option<usize> {
     let hunk = patch.as_array()?.first()?;
@@ -51,11 +46,68 @@ fn first_line(patch: &Value) -> Option<usize> {
     Some((start + before).max(1))
 }
 
+/// The changes of each file, in the order the files come.
+fn by_file(diffs: &[Diff]) -> Vec<(&Path, Vec<&Diff>)> {
+    let mut files: Vec<(&Path, Vec<&Diff>)> = Vec::new();
+    for diff in diffs {
+        match files.iter_mut().find(|(path, _)| *path == diff.path) {
+            Some((_, of)) => of.push(diff),
+            None => files.push((&diff.path, vec![diff])),
+        }
+    }
+    files
+}
+
+/// `text` with `from` made `to`: an agent says the whole of a file or a
+/// piece of it. None: it isn't there, or there are several.
+fn replaced(text: &str, from: &str, to: &str) -> Option<String> {
+    if text == from {
+        return Some(to.to_string());
+    }
+    (!from.is_empty() && text.matches(from).count() == 1).then(|| text.replacen(from, to, 1))
+}
+
+/// What a file held before the changes made to it, from what it holds now.
+fn undone(now: &str, diffs: &[&Diff]) -> Before {
+    let mut text = now.to_string();
+    for diff in diffs.iter().rev() {
+        let Some(old) = &diff.old else {
+            return Before::New;
+        };
+        match replaced(&text, &diff.new, old) {
+            Some(before) => text = before,
+            None => return Before::Unknown,
+        }
+    }
+    Before::Text(text)
+}
+
 impl Changes {
-    /// What a tool that ended well changed. `data` is what it gave besides
-    /// its text: the file as it was.
+    /// What a tool that ended well changed, as an agent says it.
+    pub fn diffs_done(&mut self, diffs: &[Diff]) -> Vec<Change> {
+        by_file(diffs)
+            .into_iter()
+            .map(|(path, diffs)| {
+                let now = std::fs::read_to_string(path).unwrap_or_default();
+                let before = undone(&now, &diffs);
+                let line = match &before {
+                    Before::Text(text) => changed_line(text, &now),
+                    _ => 1,
+                };
+                // Only the first one counts, as below.
+                self.files.entry(path.to_path_buf()).or_insert(before);
+                Change {
+                    path: path.to_path_buf(),
+                    line,
+                }
+            })
+            .collect()
+    }
+
+    /// What a tool of Claude that ended well changed. `data` is what it gave
+    /// besides its text: the file as it was.
     pub fn tool_done(&mut self, tool: &ToolUse, data: &Value) -> Option<Change> {
-        if !writes(&tool.name) {
+        if tool.kind != Kind::Write {
             return None;
         }
         let path = data["filePath"]
@@ -105,9 +157,52 @@ impl Changes {
     }
 }
 
-/// What an edit asked for would make of a file, to show it before it is
-/// allowed: (before, after). None: it can't be told.
-pub fn preview(tool: &str, input: &Value) -> Option<(PathBuf, String, String)> {
+/// What a permission asked would make of the files, to show it before it is
+/// allowed: (before, after) for each. Empty: it can't be told.
+pub fn previews(request: &Request) -> Vec<(PathBuf, String, String)> {
+    if request.diffs.is_empty() {
+        return preview(&request.tool.name, &request.tool.input)
+            .into_iter()
+            .collect();
+    }
+    by_file(&request.diffs)
+        .into_iter()
+        .map(|(path, diffs)| {
+            let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MOST);
+            let before = small
+                .then(|| std::fs::read_to_string(path).ok())
+                .flatten()
+                .unwrap_or_default();
+            let after = diffs
+                .iter()
+                .try_fold(before.clone(), |text, d| match &d.old {
+                    Some(old) => replaced(&text, old, &d.new),
+                    None => Some(d.new.clone()),
+                });
+            match after {
+                Some(after) => (path.to_path_buf(), before, after),
+                // Not found in the file: the pieces as they are said.
+                None => {
+                    let join = |piece: &dyn Fn(&Diff) -> String| {
+                        diffs
+                            .iter()
+                            .map(|d| piece(d))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    (
+                        path.to_path_buf(),
+                        join(&|d| d.old.clone().unwrap_or_default()),
+                        join(&|d| d.new.clone()),
+                    )
+                }
+            }
+        })
+        .collect()
+}
+
+/// The same for a tool of Claude.
+fn preview(tool: &str, input: &Value) -> Option<(PathBuf, String, String)> {
     let path = PathBuf::from(input["file_path"].as_str()?);
     let meta = std::fs::metadata(&path).ok();
     if meta.is_some_and(|m| m.len() > MOST) {
@@ -293,11 +388,7 @@ mod tests {
     use serde_json::json;
 
     fn tool(name: &str, input: Value) -> ToolUse {
-        ToolUse {
-            id: "t".into(),
-            name: name.into(),
-            input,
-        }
+        crate::claude::protocol::tool("t", name, &input)
     }
 
     #[test]
@@ -359,6 +450,43 @@ mod tests {
             &input(json!({"old_string": "absent", "new_string": "z"}))
         )
         .is_none());
+    }
+
+    #[test]
+    fn what_an_agent_says_it_changed_is_undone_to_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        let diff = |old: Option<&str>, new: &str| Diff {
+            path: file.clone(),
+            old: old.map(String::from),
+            new: new.into(),
+        };
+        let before = |diffs: &[Diff]| {
+            let mut changes = Changes::default();
+            let found = changes.diffs_done(diffs);
+            (changes.files[&file].clone(), found[0].line, found.len())
+        };
+        // Before it is made: pieces, the whole, or what can't be placed.
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let pieces = [diff(Some("two"), "2"), diff(Some("three"), "3")];
+        let asked = |diffs: &[Diff]| {
+            previews(&Request {
+                diffs: diffs.to_vec(),
+                ..Request::default()
+            })
+            .remove(0)
+        };
+        assert_eq!(asked(&pieces).2, "one\n2\n3\n");
+        assert_eq!(asked(&[diff(Some("one\ntwo\nthree\n"), "all")]).2, "all");
+        assert_eq!(asked(&[diff(Some("absent"), "new")]).1, "absent");
+        // Once made.
+        std::fs::write(&file, "one\n2\n3\n").unwrap();
+        let text = Before::Text("one\ntwo\nthree\n".into());
+        assert_eq!(before(&pieces), (text.clone(), 2, 1));
+        let whole = [diff(Some("one\ntwo\nthree\n"), "one\n2\n3\n")];
+        assert_eq!(before(&whole), (text, 2, 1));
+        assert_eq!(before(&[diff(None, "one\n2\n3\n")]).0, Before::New);
+        assert_eq!(before(&[diff(Some("x"), "\n")]).0, Before::Unknown);
     }
 
     #[test]

@@ -85,13 +85,9 @@ pub fn detect(home: &Path, extra: Option<&str>) -> Vec<Account> {
 /// The `claude` to run: an editor started from the desktop may not have the
 /// folders of the shell in its `PATH`.
 pub fn find_program(home: &Path, path: &str) -> PathBuf {
-    std::env::split_paths(path)
-        .chain([
-            home.join(".local/bin"),
-            home.join(".claude/local"),
-            PathBuf::from("/usr/local/bin"),
-            PathBuf::from("/opt/homebrew/bin"),
-        ])
+    crate::acp::agents::folders(home, path)
+        .into_iter()
+        .chain([home.join(".claude/local")])
         .map(|dir| dir.join("claude"))
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("claude"))
@@ -102,6 +98,25 @@ impl Account {
         self.program
             .clone()
             .unwrap_or_else(|| find_program(&home(), &std::env::var("PATH").unwrap_or_default()))
+    }
+
+    /// The command that starts its `claude`.
+    pub fn command(&self) -> Command {
+        let program = self.program();
+        let mut command = Command::new(&program);
+        self.apply(&mut command);
+        // Installed with npm, it needs the `node` beside it: after all the
+        // rest, so that what the user runs stays what it is.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let beside = program.parent().filter(|p| p.is_absolute());
+        if let Some(beside) = beside.filter(|b| !path.iter().any(|p| p == b)) {
+            path.push(beside.to_path_buf());
+            if let Ok(path) = std::env::join_paths(path) {
+                command.env("PATH", path);
+            }
+        }
+        command
     }
 
     /// Sets a command to run as this account.

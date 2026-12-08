@@ -25,6 +25,15 @@ fn short(folder: &Path, home: &Path) -> String {
     }
 }
 
+/// The same with its last folder only, `~/…/shop`.
+pub fn brief(folder: &Path, home: &Path) -> String {
+    let path = short(folder, home);
+    match (path.split_once('/'), path.rsplit_once('/')) {
+        (Some((root, first)), Some((_, last))) if first != last => format!("{root}/…/{last}"),
+        _ => path,
+    }
+}
+
 /// Each folder once, with how the list names it, in the order offered.
 pub fn choices(
     home: &Path,
@@ -112,5 +121,11 @@ mod tests {
             name(&src)
         );
         assert_eq!(choices(home, &[], &BTreeSet::new(), Some(home)).len(), 1);
+        let brief = |path: &str| brief(&home.join(path), home);
+        assert_eq!(brief(""), "~");
+        assert_eq!(brief("code"), "~/code");
+        assert_eq!(brief("code/a/shop"), "~/…/shop");
+        assert_eq!(brief("/etc"), "/etc");
+        assert_eq!(brief("/srv/www/app"), "/…/app");
     }
 }

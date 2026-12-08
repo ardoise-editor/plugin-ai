@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::acp::protocol::Login;
+use crate::agent::{Diff, Event, Kind, Limits, Request, ToolUse};
 use crate::claude::history::Past;
-use crate::claude::protocol::{Event, Limits, Mode, Request, ToolUse};
+use crate::claude::protocol::Mode;
 
 /// A question of the assistant with its choices, and what is picked.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -28,7 +30,7 @@ pub enum ToolState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     User(String),
-    Claude {
+    Answer {
         text: String,
         /// Still being written.
         writing: bool,
@@ -36,7 +38,7 @@ pub enum Entry {
     Tool {
         tool: ToolUse,
         state: ToolState,
-        /// Used by an agent Claude started.
+        /// Used by an agent the assistant started.
         side: bool,
     },
     /// A permission, a question or a plan that waits (`answer`: none).
@@ -47,17 +49,26 @@ pub enum Entry {
         why: String,
         answer: Option<String>,
     },
+    /// The agent has to be logged in: what it says, and the ways it offers.
+    Login {
+        why: String,
+        logins: Vec<Login>,
+    },
     Error(String),
 }
 
 #[derive(Debug, Default)]
 pub struct Chat {
     pub entries: Vec<Entry>,
-    /// The id of the conversation, once Claude said it.
+    /// What was done and is shown in full, by where it begins.
+    pub open: BTreeSet<usize>,
+    /// The id of the conversation, once the assistant said it.
     pub session: Option<String>,
     /// The folder it is held in, once begun.
     pub folder: Option<PathBuf>,
     pub busy: bool,
+    /// Asked to stop: asked again, it is ended.
+    pub stopping: bool,
     pub model: String,
     /// The tokens it holds, and the most the model takes.
     pub context: u64,
@@ -70,12 +81,13 @@ pub struct Chat {
 /// What an event asks of the rest of the plugin.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    /// A tool ended well: the files it may have changed.
     /// A command ended, well or not: it may have written before it failed.
     CommandEnded(String),
+    /// A tool ended well: the files it may have changed.
     ToolDone {
         tool: ToolUse,
         data: Value,
+        diffs: Vec<Diff>,
     },
     /// Something waits for the user.
     Waiting,
@@ -98,16 +110,16 @@ impl Chat {
     }
 
     /// The text being written ends where it is.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for entry in &mut self.entries {
-            if let Entry::Claude { writing, .. } = entry {
+            if let Entry::Answer { writing, .. } = entry {
                 *writing = false;
             }
         }
     }
 
     /// What waits can't be answered any more.
-    fn cancel_asks(&mut self, why: &str, only: Option<&str>) {
+    pub fn cancel_asks(&mut self, why: &str, only: Option<&str>) {
         for entry in &mut self.entries {
             if let Entry::Ask {
                 request, answer, ..
@@ -140,15 +152,53 @@ impl Chat {
             }
             Event::ModeChanged(mode) => return vec![Effect::ModeChanged(mode)],
             Event::Delta(piece) => match self.entries.last_mut() {
-                Some(Entry::Claude {
+                Some(Entry::Answer {
                     text,
                     writing: true,
                 }) => text.push_str(&piece),
-                _ => self.entries.push(Entry::Claude {
+                _ => self.entries.push(Entry::Answer {
                     text: piece,
                     writing: true,
                 }),
             },
+            Event::Settled => self.settle(),
+            Event::UserPiece { text, new } => match self.entries.last_mut() {
+                Some(Entry::User(said)) if !new => said.push_str(&text),
+                _ => {
+                    self.settle();
+                    self.entries.push(Entry::User(text));
+                }
+            },
+            Event::Tool(tool) => {
+                let known = self.entries.iter_mut().rev().find_map(|e| match e {
+                    Entry::Tool { tool: old, .. } if old.id == tool.id => Some(old),
+                    _ => None,
+                });
+                match known {
+                    Some(old) => *old = tool,
+                    None => {
+                        self.settle();
+                        self.entries.push(Entry::Tool {
+                            tool,
+                            state: ToolState::Running,
+                            side: false,
+                        });
+                    }
+                }
+            }
+            Event::Usage {
+                context,
+                window,
+                cost,
+            } => {
+                self.context = context;
+                self.context_window = window;
+                if let Some(cost) = cost {
+                    // Of the whole conversation already.
+                    self.cost_before = 0.0;
+                    self.cost = cost;
+                }
+            }
             Event::Said {
                 text,
                 tools,
@@ -164,13 +214,13 @@ impl Chat {
                         .entries
                         .iter_mut()
                         .rev()
-                        .find(|e| matches!(e, Entry::Claude { writing: true, .. }));
+                        .find(|e| matches!(e, Entry::Answer { writing: true, .. }));
                     match open {
-                        Some(Entry::Claude { text, writing }) => {
+                        Some(Entry::Answer { text, writing }) => {
                             *text = whole;
                             *writing = false;
                         }
-                        _ => self.entries.push(Entry::Claude {
+                        _ => self.entries.push(Entry::Answer {
                             text: whole,
                             writing: false,
                         }),
@@ -189,10 +239,11 @@ impl Chat {
                 error,
                 text,
                 data,
+                diffs,
             } => {
                 if let Some((tool, state)) = self.tool_mut(&id) {
                     let tool = tool.clone();
-                    let command = (tool.name == "Bash").then(|| tool.id.clone());
+                    let command = (tool.kind == Kind::Command).then(|| tool.id.clone());
                     if error {
                         *state = ToolState::Failed(text);
                         return command.map(Effect::CommandEnded).into_iter().collect();
@@ -200,14 +251,14 @@ impl Chat {
                     *state = ToolState::Done;
                     return match command {
                         Some(id) => vec![Effect::CommandEnded(id)],
-                        None => vec![Effect::ToolDone { tool, data }],
+                        None => vec![Effect::ToolDone { tool, data, diffs }],
                     };
                 }
             }
             Event::Ask(request) => {
                 self.settle();
                 self.entries.push(Entry::Ask {
-                    request,
+                    request: *request,
                     answers: Answers::default(),
                     why: String::new(),
                     answer: None,
@@ -227,6 +278,7 @@ impl Chat {
                 self.settle();
                 self.cancel_asks(gone, None);
                 self.busy = false;
+                self.stopping = false;
                 if let Some(cost) = cost {
                     self.cost = cost;
                 }
@@ -234,9 +286,21 @@ impl Chat {
                     self.context_window = window;
                 }
                 if !text.is_empty() && error {
-                    self.entries.push(Entry::Error(text));
+                    // Claude Code says it as an answer too: once is enough.
+                    if matches!(self.entries.last(), Some(Entry::Answer { text: said, .. }) if said.trim() == text.trim())
+                    {
+                        self.entries.pop();
+                    }
+                    self.entries.push(if text.contains("/login") {
+                        Entry::Login {
+                            why: text,
+                            logins: Vec::new(),
+                        }
+                    } else {
+                        Entry::Error(text)
+                    });
                 } else if !text.is_empty() && said_nothing {
-                    self.entries.push(Entry::Claude {
+                    self.entries.push(Entry::Answer {
                         text,
                         writing: false,
                     });
@@ -249,7 +313,7 @@ impl Chat {
         Vec::new()
     }
 
-    /// `claude` ended: what ran will not end.
+    /// The assistant ended: what ran will not end.
     pub fn ended(&mut self, gone: &str, why: Option<String>) {
         self.settle();
         self.cancel_asks(gone, None);
@@ -264,6 +328,7 @@ impl Chat {
             self.entries.push(Entry::Error(why));
         }
         self.busy = false;
+        self.stopping = false;
         // The next one counts its cost from nothing.
         self.cost_before += std::mem::take(&mut self.cost);
     }
@@ -273,7 +338,7 @@ impl Chat {
         for piece in past {
             match piece {
                 Past::User(text) => self.entries.push(Entry::User(text)),
-                Past::Claude(text) => self.entries.push(Entry::Claude {
+                Past::Claude(text) => self.entries.push(Entry::Answer {
                     text,
                     writing: false,
                 }),
@@ -308,6 +373,8 @@ pub fn summary(tool: &ToolUse) -> String {
         .or_else(|| said("description"))
         .or_else(|| said("skill"))
         .or_else(|| said("path"))
+        // An agent that says nothing of what it gives the tool.
+        .or_else(|| Some(tool.title.as_str()).filter(|t| *t != tool.name))
         .unwrap_or_default();
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() > 90 {
@@ -323,11 +390,7 @@ mod tests {
     use serde_json::json;
 
     fn tool(id: &str) -> ToolUse {
-        ToolUse {
-            id: id.into(),
-            name: "Edit".into(),
-            input: json!({"file_path": "/a/b.rs"}),
-        }
+        crate::claude::protocol::tool(id, "Edit", &json!({"file_path": "/a/b.rs"}))
     }
 
     fn said(text: Option<&str>, tools: Vec<ToolUse>) -> Event {
@@ -357,7 +420,7 @@ mod tests {
         chat.apply(said(Some("Hello!"), vec![tool("t")]), "gone");
         assert_eq!(
             chat.entries[1],
-            Entry::Claude {
+            Entry::Answer {
                 text: "Hello!".into(),
                 writing: false
             }
@@ -367,6 +430,7 @@ mod tests {
             error: false,
             text: String::new(),
             data: json!({"a": 1}),
+            diffs: Vec::new(),
         };
         assert!(matches!(
             chat.apply(result, "gone")[..],
@@ -386,13 +450,10 @@ mod tests {
         let mut chat = Chat::default();
         chat.user("go");
         chat.apply(said(None, vec![tool("t")]), "gone");
-        let ask = Event::Ask(Request {
+        let ask = Event::Ask(Box::new(Request {
             id: "r".into(),
-            tool: "Bash".into(),
-            input: json!({}),
-            description: String::new(),
-            suggestions: Vec::new(),
-        });
+            ..Request::default()
+        }));
         assert_eq!(chat.apply(ask, "gone"), [Effect::Waiting]);
         assert_eq!(chat.pending(), 1);
         chat.cost = 1.0;
@@ -411,23 +472,66 @@ mod tests {
         let mut chat = Chat::default();
         chat.user("/cost");
         chat.apply(done(false, "$0"), "gone");
-        assert!(matches!(chat.entries.last(), Some(Entry::Claude { text, .. }) if text == "$0"));
+        assert!(matches!(chat.entries.last(), Some(Entry::Answer { text, .. }) if text == "$0"));
         chat.user("x");
         chat.apply(done(true, "Not logged in"), "gone");
         assert_eq!(
             chat.entries.last(),
             Some(&Entry::Error("Not logged in".into()))
         );
+        // Said twice by Claude Code: once here, with the way out.
+        let why = "Not logged in · Please run /login";
+        chat.user("y");
+        chat.apply(said(Some(why), Vec::new()), "gone");
+        chat.apply(done(true, why), "gone");
+        let n = chat.entries.len();
+        assert_eq!(chat.entries[n - 2], Entry::User("y".into()));
+        assert!(matches!(&chat.entries[n - 1], Entry::Login { why: w, .. } if w == why));
+    }
+
+    #[test]
+    fn what_another_agent_says_makes_the_same_conversation() {
+        let mut chat = Chat::default();
+        for (text, new) in [("Hel", true), ("lo", false), ("Again", true)] {
+            let text = text.to_string();
+            chat.apply(Event::UserPiece { text, new }, "gone");
+        }
+        assert_eq!(chat.entries[0], Entry::User("Hello".into()));
+        chat.apply(Event::Delta("a".into()), "gone");
+        chat.apply(Event::Tool(tool("t")), "gone");
+        let mut more = tool("t");
+        more.title = "Known now".into();
+        chat.apply(Event::Tool(more.clone()), "gone");
+        chat.apply(Event::Delta("b".into()), "gone");
+        assert_eq!(chat.entries.len(), 5, "{:?}", chat.entries);
+        assert!(matches!(
+            &chat.entries[2],
+            Entry::Answer { writing: false, .. }
+        ));
+        assert!(matches!(&chat.entries[3], Entry::Tool { tool, .. } if *tool == more));
+        chat.cost_before = 3.0;
+        let usage = Event::Usage {
+            context: 5,
+            window: 10,
+            cost: Some(1.0),
+        };
+        chat.apply(usage, "gone");
+        assert_eq!((chat.context, chat.total_cost()), (5, 1.0));
     }
 
     #[test]
     fn a_tool_is_said_in_a_line() {
         assert_eq!(summary(&tool("t")), "/a/b.rs");
         let long = ToolUse {
-            id: String::new(),
-            name: "Bash".into(),
             input: json!({"command": format!("echo\n{}", "a".repeat(200))}),
+            ..ToolUse::default()
         };
         assert_eq!(summary(&long).chars().count(), 91);
+        let titled = ToolUse {
+            name: "fetch".into(),
+            title: "Reading the page".into(),
+            ..ToolUse::default()
+        };
+        assert_eq!(summary(&titled), "Reading the page");
     }
 }

@@ -1,5 +1,5 @@
-//! The plugin at work: the conversation with `claude`, what the user does,
-//! and what follows from what it says. Cheap to clone, for the threads.
+//! The plugin at work: the conversation with `claude` (with another agent:
+//! see `acp`), what the user does, and what follows from what it says. Cheap to clone, for the threads.
 //!
 //! The state is never held locked while the editor is asked something nor
 //! while `claude` or `git` run.
@@ -15,13 +15,18 @@ use ardoise_plugin::Host;
 use rust_i18n::t;
 use serde_json::{json, Value};
 
+use crate::acp::agents;
+use crate::agent::{Agent, Event, Kind, Session, ToolUse};
 use crate::changes::{self, Before, Change};
 use crate::chat::{Chat, Effect, Entry};
-use crate::claude::history;
-use crate::claude::process::{Claude, Said};
-use crate::claude::protocol::{self, Event, Mode, ToolUse};
+use crate::claude::process::{self, Said};
+use crate::claude::protocol::{self, Mode};
+use crate::claude::{accounts, history};
+use crate::process::Process;
 use crate::state::{Running, State};
 use crate::{statusline, ui};
+
+mod acp;
 
 pub const PANEL: &str = "chat";
 /// While an answer is written, the panel is drawn again at most this often.
@@ -37,6 +42,10 @@ pub struct Ctx {
     stale: Arc<AtomicBool>,
     /// Numbers the runs of the status line: only the last one is kept.
     statuses: Arc<AtomicU64>,
+    /// An agent is connected to once, and a conversation opened once,
+    /// whoever asks.
+    connecting: Arc<Mutex<()>>,
+    opening: Arc<Mutex<()>>,
 }
 
 impl Ctx {
@@ -46,6 +55,8 @@ impl Ctx {
             host,
             stale: Arc::default(),
             statuses: Arc::default(),
+            connecting: Arc::default(),
+            opening: Arc::default(),
         }
     }
 
@@ -77,8 +88,52 @@ impl Ctx {
 
     // ── The lists ─────────────────────────────────────────────────────
 
+    /// Looks for the accounts and the agents of this machine.
+    pub fn find_agents(&self) {
+        let (home, data, configs) = {
+            let state = self.lock();
+            (
+                state.home.clone(),
+                state.data_dir.clone(),
+                state.configs.clone(),
+            )
+        };
+        let read = |name: &str| std::fs::read_to_string(data.join(name)).ok();
+        let claude = accounts::detect(&home, read("accounts.json").as_deref());
+        let extra = read("agents.json");
+        let others = agents::detect(&program_folders(&home), extra.as_deref(), &configs);
+        let offered = others
+            .iter()
+            .filter(|a| !configs.get(&a.name).is_some_and(|c| c.off))
+            .cloned();
+        let found = claude.into_iter().map(Agent::Claude);
+        let found = found.chain(offered.map(Agent::Acp)).collect();
+        let mut state = self.lock();
+        state.installed = others;
+        state.found(found);
+    }
+
+    /// What was changed in the settings page is kept, and the chat follows.
+    /// A conversation already open stays as it is.
+    pub fn keep_settings(&self) {
+        self.lock().settings_keep();
+        self.find_agents();
+        {
+            let mut state = self.lock();
+            let none = state.chat.session.is_none() && state.acp.connecting.is_none();
+            if none && state.is_acp() && !state.chat.busy && !state.loading {
+                state.no_session();
+            }
+        }
+        self.draw();
+    }
+
     /// Lists the conversations of the account again, in the background.
     pub fn reload_sessions(&self) {
+        if self.lock().is_acp() {
+            self.reload_acp_sessions();
+            return;
+        }
         let wanted = {
             let state = self.lock();
             state.account().map(|a| {
@@ -166,6 +221,7 @@ impl Ctx {
 
     /// Leaves the conversation: another one begins, with nothing of it.
     pub fn reset(&self) {
+        self.leave_acp_session();
         let (old, marked) = {
             let mut state = self.lock();
             state.generation += 1;
@@ -174,7 +230,10 @@ impl Ctx {
             state.changes = Default::default();
             state.held.clear();
             state.chat = Chat::default();
+            state.mode = state.picked_mode;
+            state.sessions_open = false;
             state.loading = false;
+            state.no_session();
             (old, marked)
         };
         // Outside of the lock: ending `claude` takes a moment.
@@ -213,7 +272,11 @@ impl Ctx {
 
     /// Whether the conversation may be left (a turn running is stopped).
     fn may_leave(&self) -> bool {
-        !self.lock().chat.busy || self.confirm(t!("ai.confirm_leave"))
+        let (busy, who) = {
+            let state = self.lock();
+            (state.chat.busy, state.who())
+        };
+        !busy || self.confirm(t!("ai.confirm_leave", agent = who))
     }
 
     pub fn new_conversation(&self) {
@@ -229,7 +292,11 @@ impl Ctx {
 
     /// Takes a past conversation up again: read now, continued at the next
     /// message.
-    fn resume(&self, session: history::Session) {
+    fn resume(&self, session: Session) {
+        let Some(file) = session.file.clone() else {
+            self.resume_acp(session);
+            return;
+        };
         self.reset();
         let generation = {
             let mut state = self.lock();
@@ -241,7 +308,7 @@ impl Ctx {
         self.draw();
         let ctx = self.clone();
         std::thread::spawn(move || {
-            let past = history::transcript(&session.file, PAST);
+            let past = history::transcript(&file, PAST);
             {
                 let mut state = ctx.lock();
                 if state.generation != generation {
@@ -249,7 +316,10 @@ impl Ctx {
                 }
                 state.loading = false;
                 match past {
-                    Ok(past) => state.chat.restore(past),
+                    Ok((past, model)) => {
+                        state.chat.restore(past);
+                        state.chat.model = model.unwrap_or_default();
+                    }
                     Err(e) => state.chat.entries.push(Entry::Error(e)),
                 }
             }
@@ -258,13 +328,22 @@ impl Ctx {
         });
     }
 
-    /// Claude Code runs the settings and the hooks of a folder without
-    /// asking when it is driven: the user says first they trust it.
+    /// Claude Code, and others, run the settings and the hooks of a folder
+    /// without asking when they are driven: the user says first they trust
+    /// it.
     fn trusts(&self, folder: &Path) -> bool {
-        if self.lock().trusted.contains(folder) {
-            return true;
-        }
-        if !self.confirm(t!("ai.confirm_trust", folder = folder.display())) {
+        let who = {
+            let state = self.lock();
+            if state.trusted.contains(folder) {
+                return true;
+            }
+            state.who()
+        };
+        if !self.confirm(t!(
+            "ai.confirm_trust",
+            folder = folder.display(),
+            agent = who
+        )) {
             return false;
         }
         let mut state = self.lock();
@@ -274,7 +353,7 @@ impl Ctx {
     }
 
     /// The `claude` of the conversation, started if it isn't.
-    fn claude(&self) -> Result<Arc<Claude>, String> {
+    fn claude(&self) -> Result<Arc<Process>, String> {
         let (account, folder, mode, resume, generation) = {
             let mut state = self.lock();
             if let Some(running) = &state.running {
@@ -294,12 +373,22 @@ impl Ctx {
         let ctx = self.clone();
         let (model, extra) = {
             let state = self.lock();
-            (state.model.clone(), state.extra_args.clone())
+            // A conversation taken up again keeps its own.
+            let own = Some(&state.chat.model).filter(|m| resume.is_some() && !m.is_empty());
+            (
+                own.unwrap_or(&state.model).clone(),
+                state.extra_args.clone(),
+            )
         };
         let arguments = protocol::arguments(mode, resume.as_deref(), &model, &extra);
-        let claude = Arc::new(Claude::start(&account, &folder, &arguments, move |said| {
-            ctx.heard(generation, said);
-        })?);
+        let claude = Arc::new(process::start(
+            &account,
+            &folder,
+            &arguments,
+            move |said| {
+                ctx.heard(generation, said);
+            },
+        )?);
         claude.send(&protocol::control("init", json!({"subtype": "initialize"})))?;
         let mut state = self.lock();
         state.chat.folder = Some(folder);
@@ -321,9 +410,22 @@ impl Ctx {
             state.folder().map(Path::to_path_buf)
         };
         let Some(folder) = folder else { return };
+        if !folder.is_dir() {
+            let mut state = self.lock();
+            state.draft = message.to_string();
+            let gone = t!("ai.folder_gone", folder = folder.display());
+            state.chat.entries.push(Entry::Error(gone.into_owned()));
+            drop(state);
+            self.draw();
+            return;
+        }
         if !self.trusts(&folder) {
             self.lock().draft = message.to_string();
             self.draw();
+            return;
+        }
+        if self.lock().is_acp() {
+            self.send_acp(message);
             return;
         }
         let started = self.claude();
@@ -346,7 +448,13 @@ impl Ctx {
             state.draft.clear();
         }
         if let Err(e) = claude.send(&protocol::user_message(message)) {
-            self.lock().chat.ended(&t!("ai.gone"), Some(e));
+            let old = {
+                let mut state = self.lock();
+                state.chat.ended(&t!("ai.gone"), Some(e));
+                state.generation += 1;
+                state.running.take()
+            };
+            drop(old);
         }
         self.draw();
     }
@@ -366,9 +474,35 @@ impl Ctx {
     }
 
     pub fn stop(&self) {
-        if self.lock().chat.busy {
+        let (busy, acp) = {
+            let state = self.lock();
+            (state.chat.busy, state.is_acp())
+        };
+        match (busy, acp) {
+            (false, _) => {}
+            (true, true) => self.stop_acp(),
+            (true, false) => self.stop_claude(),
+        }
+    }
+
+    /// Asks `claude` to stop; asked again, it is ended.
+    fn stop_claude(&self) {
+        let ended = {
+            let mut state = self.lock();
+            if std::mem::replace(&mut state.chat.stopping, true) {
+                // The next message takes the conversation up again.
+                state.generation += 1;
+                state.chat.ended(&t!("ai.gone"), None);
+                Some(state.running.take())
+            } else {
+                None
+            }
+        };
+        if ended.is_none() {
             self.control(json!({"subtype": "interrupt"}));
         }
+        drop(ended);
+        self.draw();
     }
 
     /// The user picked a mode.
@@ -382,6 +516,10 @@ impl Ctx {
             (state.mode, restart, state.chat.busy)
         };
         if mode == old {
+            // That of the conversation only until now.
+            let mut state = self.lock();
+            state.picked_mode = mode;
+            state.save();
             return;
         }
         if restart && busy {
@@ -396,6 +534,7 @@ impl Ctx {
         let ended = {
             let mut state = self.lock();
             state.mode = mode;
+            state.picked_mode = mode;
             state.save();
             if restart {
                 // The next message takes the conversation up again.
@@ -425,7 +564,7 @@ impl Ctx {
                     // Ended on its own: while it worked, that is a failure.
                     let why = state.chat.busy.then(|| {
                         if errors.is_empty() {
-                            t!("ai.stopped_alone").into_owned()
+                            t!("ai.stopped_alone", agent = state.who()).into_owned()
                         } else {
                             errors
                         }
@@ -437,59 +576,78 @@ impl Ctx {
                 self.draw();
             }
             Said::Event(Event::Unknown(id)) => {
-                let claude = self.lock().running.as_ref().map(|r| r.claude.clone());
+                let claude = {
+                    let state = self.lock();
+                    let running = state.running.as_ref();
+                    running
+                        .filter(|_| state.generation == generation)
+                        .map(|r| r.claude.clone())
+                };
                 if let Some(claude) = claude {
                     let _ = claude.send(&protocol::unsupported(&id));
                 }
             }
-            Said::Event(event) => {
-                // Read now, before they are written (when the plugin hears
-                // of a command before it runs).
-                if let Event::Said { tools, .. } = &event {
-                    self.hold(tools);
-                }
-                let piece = matches!(event, Event::Delta(_));
-                let effects = {
-                    let mut state = self.lock();
-                    if state.generation != generation {
-                        return;
-                    }
-                    state.chat.apply(event, &t!("ai.gone"))
-                };
-                if piece {
-                    self.stale.store(true, Ordering::Relaxed);
-                } else {
-                    self.draw();
-                }
-                for effect in effects {
-                    self.follow_up(generation, effect);
-                }
+            Said::Event(event) => self.happened(generation, event),
+        }
+    }
+
+    /// Something said in the conversation, and what follows from it.
+    fn happened(&self, generation: u64, event: Event) {
+        // Read now, before they are written (when the plugin hears of a
+        // command before it runs).
+        match &event {
+            Event::Said { tools, .. } => self.hold(tools),
+            Event::Tool(tool) => self.hold(std::slice::from_ref(tool)),
+            _ => {}
+        }
+        let piece = matches!(event, Event::Delta(_));
+        let effects = {
+            let mut state = self.lock();
+            if state.generation != generation {
+                return;
             }
+            state.chat.apply(event, &t!("ai.gone"))
+        };
+        if piece {
+            self.stale.store(true, Ordering::Relaxed);
+        } else {
+            self.draw();
+        }
+        for effect in effects {
+            self.follow_up(generation, effect);
         }
     }
 
     fn follow_up(&self, generation: u64, effect: Effect) {
         match effect {
-            Effect::ToolDone { tool, data } => {
-                if changes::writes(&tool.name) {
-                    let change = {
+            Effect::ToolDone { tool, data, diffs } => {
+                if tool.kind == Kind::Write || !diffs.is_empty() {
+                    let changes = {
                         let mut state = self.lock();
                         // What it wrote is said: not looked for again.
                         state.since = Some(SystemTime::now());
-                        state.changes.tool_done(&tool, &data)
+                        if diffs.is_empty() {
+                            state.changes.tool_done(&tool, &data).into_iter().collect()
+                        } else {
+                            state.changes.diffs_done(&diffs)
+                        }
                     };
-                    if let Some(change) = change {
-                        self.show_change(&change);
+                    // The first stays in front, as for a command.
+                    for change in changes.iter().take(3).rev() {
+                        self.show_change(change);
                     }
                 }
             }
             Effect::CommandEnded(id) => self.look_for_changes(generation, &id),
             Effect::Waiting => {
-                let shown = self.lock().shown;
+                let (shown, who) = {
+                    let state = self.lock();
+                    (state.shown, state.who())
+                };
                 if !shown {
                     self.host.show_panel(PANEL);
                 }
-                self.host.notify(t!("ai.waiting_for_you"));
+                self.host.notify(t!("ai.waiting_for_you", agent = who));
             }
             Effect::Limits(limits) => {
                 {
@@ -521,9 +679,15 @@ impl Ctx {
             (state.folder().map(Path::to_path_buf), state.home.clone())
         };
         let Some(folder) = folder else { return };
-        for tool in tools.iter().filter(|t| t.name == "Bash") {
-            let command = tool.input["command"].as_str().unwrap_or_default();
-            let held = changes::snapshot(changes::named(command, &folder, &home));
+        for tool in tools.iter().filter(|t| t.kind == Kind::Command) {
+            let Some(command) = tool.command() else {
+                continue;
+            };
+            // Said again: what was read first is what was there before.
+            if self.lock().held.contains_key(&tool.id) {
+                continue;
+            }
+            let held = changes::snapshot(changes::named(&command, &folder, &home));
             self.lock().held.insert(tool.id.clone(), held);
         }
     }
@@ -614,7 +778,7 @@ impl Ctx {
                 }
                 "pick" => {
                     if let (Some(q), Some(o)) = (number(0), number(1)) {
-                        let multi = request.input["questions"][q]["multiSelect"] == true;
+                        let multi = request.tool.input["questions"][q]["multiSelect"] == true;
                         let picked = answers.picked.entry(q).or_default();
                         if !picked.remove(&o) {
                             if !multi {
@@ -632,7 +796,7 @@ impl Ctx {
                     None
                 }
                 "submit" => {
-                    let input = answered(&request.input, answers);
+                    let input = answered(&request.tool.input, answers);
                     *answer = Some(t!("ai.answered").into_owned());
                     Some(protocol::allow(id, &input, Vec::new()))
                 }
@@ -641,7 +805,7 @@ impl Ctx {
                     if verb == "plan_edits" {
                         new_mode = Some(Mode::AcceptEdits);
                     }
-                    Some(protocol::allow(id, &request.input, Vec::new()))
+                    Some(protocol::allow(id, &request.tool.input, Vec::new()))
                 }
                 "always" => {
                     let Some(rule) = number(0).and_then(|i| request.suggestions.get(i)).cloned()
@@ -653,7 +817,7 @@ impl Ctx {
                     if rule["type"] == "setMode" {
                         shown_mode = rule["mode"].as_str().and_then(Mode::from_name);
                     }
-                    Some(protocol::allow(id, &request.input, vec![rule]))
+                    Some(protocol::allow(id, &request.tool.input, vec![rule]))
                 }
                 "deny" => {
                     let reason = why.trim();
@@ -691,17 +855,18 @@ impl Ctx {
             _ => None,
         });
         let Some(request) = request else { return };
-        match changes::preview(&request.tool, &request.input) {
-            Some((path, before, after)) => {
-                let name = path.display().to_string();
-                if let Err(e) = self.host.open_diff(
-                    (format!("{name} — {}", t!("ai.now")), before),
-                    (format!("{name} — {}", t!("ai.proposed")), after),
-                ) {
-                    self.host.error(e.message);
-                }
+        let previews = changes::previews(&request);
+        if previews.is_empty() {
+            self.host.error(t!("ai.no_preview"));
+        }
+        for (path, before, after) in previews {
+            let name = path.display().to_string();
+            if let Err(e) = self.host.open_diff(
+                (format!("{name} — {}", t!("ai.now")), before),
+                (format!("{name} — {}", t!("ai.proposed")), after),
+            ) {
+                self.host.error(e.message);
             }
-            None => self.host.error(t!("ai.no_preview")),
         }
     }
 
@@ -718,17 +883,62 @@ impl Ctx {
     pub fn ui_event(&self, event: &UiEvent) {
         let action = event.action.as_str();
         let value = event.text();
+        // Picked from the menu of a message, as from the list.
+        let (action, value) = match action.strip_prefix("account|") {
+            Some(label) => ("account", Some(label)),
+            None => (action, value),
+        };
         if let Some(rest) = action.strip_prefix("ask|") {
             let mut parts = rest.split('|');
             let (Some(id), Some(verb)) = (parts.next(), parts.next()) else {
                 return;
             };
             let rest: Vec<&str> = parts.collect();
-            if verb == "diff" {
-                self.see_asked(id);
-            } else {
-                self.answer(id, verb, &rest, value);
+            match verb {
+                "diff" => self.see_asked(id),
+                "choose" => self.answer_acp(id, rest.first().copied().unwrap_or_default()),
+                _ => self.answer(id, verb, &rest, value),
             }
+            return;
+        }
+        if let Some(folder) = action.strip_prefix("folder|") {
+            let folders = self.lock().folders();
+            let offered = |f: &Path| f.display().to_string() == folder;
+            if let Some((_, folder)) = folders.into_iter().find(|(_, f)| offered(f)) {
+                self.pick_folder(folder);
+            }
+            return;
+        }
+        if let Some(index) = action.strip_prefix("suggest|") {
+            let key = index
+                .parse()
+                .ok()
+                .and_then(|i: usize| ui::SUGGESTIONS.get(i));
+            if let Some(key) = key {
+                // What is being typed is not what is sent: it stays.
+                let typed = self.lock().draft.clone();
+                self.send(&t!(*key));
+                self.lock().draft = typed;
+                self.draw();
+            }
+            return;
+        }
+        if let Some(first) = action.strip_prefix("group|") {
+            if let Ok(first) = first.parse() {
+                let mut state = self.lock();
+                if !state.chat.open.remove(&first) {
+                    state.chat.open.insert(first);
+                }
+            }
+            self.draw();
+            return;
+        }
+        if let Some(setting) = action.strip_prefix("setting|") {
+            self.set_acp(setting, value.unwrap_or_default());
+            return;
+        }
+        if let Some(login) = action.strip_prefix("login|") {
+            self.log_in(login);
             return;
         }
         if let Some(index) = action.strip_prefix("open:") {
@@ -748,8 +958,9 @@ impl Ctx {
                 };
                 let now = std::fs::read_to_string(&path).unwrap_or_default();
                 let name = path.display().to_string();
+                let who = self.lock().who();
                 if let Err(e) = self.host.open_diff(
-                    (format!("{name} — {}", t!("ai.before")), before),
+                    (format!("{name} — {}", t!("ai.before", agent = who)), before),
                     (format!("{name} — {}", t!("ai.now")), now),
                 ) {
                     self.host.error(e.message);
@@ -763,17 +974,28 @@ impl Ctx {
                     .parse::<usize>()
                     .ok()
                     .and_then(|i| match self.lock().chat.entries.get(i) {
-                        Some(Entry::Claude { text, .. }) => Some(text.clone()),
+                        Some(Entry::Answer { text, .. }) => Some(text.clone()),
                         _ => None,
                     });
             if let Some(said) = said {
                 self.host.copy(said);
+                self.host.notify(t!("ai.answer_copied"));
             }
             return;
         }
         match action {
-            // Typed: kept, not drawn again.
-            "prompt" => self.lock().draft = value.unwrap_or_default().to_string(),
+            // Typed: kept, drawn again only when the field has to grow.
+            "prompt" => {
+                let grown = {
+                    let mut state = self.lock();
+                    let before = ui::field_lines(&state);
+                    state.draft = value.unwrap_or_default().to_string();
+                    ui::field_lines(&state) != before
+                };
+                if grown {
+                    self.draw();
+                }
+            }
             "send" => {
                 let message = match value {
                     // Enter gives the text; the button sends what is kept.
@@ -789,14 +1011,16 @@ impl Ctx {
             }
             "stop" => self.stop(),
             "new" => self.new_conversation(),
+            "connect" => self.connect(),
             "reload" => {
+                self.find_agents();
                 self.reload_sessions();
                 self.refresh_status();
             }
             "follow" => {
                 {
                     let mut state = self.lock();
-                    state.follow = event.checked().unwrap_or(true);
+                    state.follow = event.checked().unwrap_or(!state.follow);
                     state.save();
                 }
                 self.draw();
@@ -804,39 +1028,46 @@ impl Ctx {
             "every" => {
                 {
                     let mut state = self.lock();
-                    state.every_folder = event.checked().unwrap_or(false);
+                    state.every_folder = value == Some("all");
                     state.save();
                 }
                 self.draw();
                 self.reload_sessions();
             }
-            "folder" => {
-                let Some(label) = value else { return };
-                let picked = if label == t!("ai.folder_browse") {
-                    self.host
-                        .pick_folder(t!("ai.folder_pick"))
-                        .ok()
-                        .flatten()
-                        .filter(|f| f.is_dir())
-                } else {
-                    let folders = self.lock().folders();
-                    folders
-                        .into_iter()
-                        .find(|(name, _)| name == label)
-                        .map(|(_, folder)| folder)
-                };
+            "login.copy" => {
+                let command = ui::login_command(&self.lock());
+                if let Some(command) = command {
+                    self.host.copy(command);
+                    self.host.notify(t!("ai.copied"));
+                }
+            }
+            "browse" => {
+                let who = self.lock().who();
+                let picked = self
+                    .host
+                    .pick_folder(t!("ai.folder_pick", agent = who))
+                    .ok()
+                    .flatten()
+                    .filter(|f| f.is_dir());
                 match picked {
                     Some(folder) => self.pick_folder(folder),
                     None => self.draw(),
                 }
             }
+            "sessions" => {
+                {
+                    let mut state = self.lock();
+                    state.sessions_open = !state.sessions_open;
+                }
+                self.draw();
+            }
             "account" => {
                 let wanted = {
                     let state = self.lock();
                     state
-                        .accounts
+                        .agents
                         .iter()
-                        .position(|a| Some(a.name.as_str()) == value)
+                        .position(|a| Some(a.label().as_str()) == value)
                         .filter(|i| *i != state.picked)
                 };
                 let Some(index) = wanted else { return };
@@ -846,10 +1077,12 @@ impl Ctx {
                     return;
                 }
                 self.reset();
+                self.end_acp();
                 {
                     let mut state = self.lock();
                     state.picked = index;
                     state.sessions.clear();
+                    state.no_session();
                     state.save();
                 }
                 self.draw();
@@ -865,17 +1098,13 @@ impl Ctx {
                 }
             }
             "session" => {
-                let Some(label) = value else { return };
-                if label == t!("ai.new_conversation") {
-                    self.new_conversation();
-                    return;
-                }
                 let session = {
-                    let state = self.lock();
+                    let mut state = self.lock();
+                    state.sessions_open = false;
                     state
                         .sessions
                         .iter()
-                        .find(|s| ui::session_label(s, state.every_folder) == label)
+                        .find(|s| Some(s.id.as_str()) == value)
                         .filter(|s| state.chat.session.as_deref() != Some(s.id.as_str()))
                         .cloned()
                 };
@@ -939,6 +1168,11 @@ fn answered(input: &Value, answers: &crate::chat::Answers) -> Value {
     }
     result["answers"] = Value::Object(given);
     result
+}
+
+/// Where the programs of the agents are.
+fn program_folders(home: &Path) -> Vec<PathBuf> {
+    agents::folders(home, &std::env::var("PATH").unwrap_or_default())
 }
 
 fn now() -> i64 {
