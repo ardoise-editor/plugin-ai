@@ -1,7 +1,6 @@
 //! A running `claude`.
 
 use std::path::Path;
-use std::process::Command;
 
 use super::accounts::Account;
 use super::protocol;
@@ -22,9 +21,8 @@ pub fn start(
     arguments: &[String],
     mut heard: impl FnMut(Said) + Send + 'static,
 ) -> Result<Process, String> {
-    let mut command = Command::new(account.program());
+    let mut command = account.command();
     command.args(arguments).current_dir(folder);
-    account.apply(&mut command);
     Process::start(command, move |said| match said {
         Heard::Line(line) => {
             for event in protocol::parse(&line) {

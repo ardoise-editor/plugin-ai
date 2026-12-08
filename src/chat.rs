@@ -67,6 +67,8 @@ pub struct Chat {
     /// The folder it is held in, once begun.
     pub folder: Option<PathBuf>,
     pub busy: bool,
+    /// Asked to stop: asked again, it is ended.
+    pub stopping: bool,
     pub model: String,
     /// The tokens it holds, and the most the model takes.
     pub context: u64,
@@ -276,6 +278,7 @@ impl Chat {
                 self.settle();
                 self.cancel_asks(gone, None);
                 self.busy = false;
+                self.stopping = false;
                 if let Some(cost) = cost {
                     self.cost = cost;
                 }
@@ -325,6 +328,7 @@ impl Chat {
             self.entries.push(Entry::Error(why));
         }
         self.busy = false;
+        self.stopping = false;
         // The next one counts its cost from nothing.
         self.cost_before += std::mem::take(&mut self.cost);
     }

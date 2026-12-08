@@ -31,6 +31,7 @@ while IFS= read -r line; do
       say '{"type":"system","subtype":"init","session_id":"11111111-2222","model":"claude-opus-5-5","permissionMode":"default"}'
       say '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":4000000000},"seven_day":{"utilization":0.1,"resetsAt":4000000000}}}}'
       case "$line" in
+        *hang*) ;;
         *shell*)
           say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"{ echo B=2; } >> .env"}}],"usage":{"input_tokens":1,"output_tokens":0}}}'
           sleep 0.4
@@ -40,7 +41,7 @@ while IFS= read -r line; do
         *edit*)
           say '{"type":"stream_event","parent_tool_use_id":null,"event":{"delta":{"type":"text_delta","text":"I will **edit**."}}}'
           say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"'"$PWD"'/notes.txt","old_string":"before","new_string":"after"}}],"usage":{"input_tokens":100,"output_tokens":0}}}'
-          say '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"'"$PWD"'/notes.txt","old_string":"before","new_string":"after"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}'
+          say '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_use_id":"t1","tool_name":"Edit","input":{"file_path":"'"$PWD"'/notes.txt","old_string":"before","new_string":"after"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}'
           ;;
         *"am i in"*)
           say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Not logged in · Please run /login"}]}}'
@@ -79,6 +80,8 @@ impl Editor {
     fn start(home: &Path, data: &Path, log: &Path) -> Editor {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ai-plugin"))
             .env("HOME", home)
+            // Not the agents of this machine.
+            .env("PATH", "/usr/bin:/bin")
             .env("FAKE_LOG", log)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -460,7 +463,8 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     assert!(last.contains("--dangerously-skip-permissions"), "{last}");
     assert!(last.contains("--resume 11111111-2222"), "{last}");
     assert!(last.contains("--model claude-opus-5-5"), "its own: {last}");
-    assert!(read(data.join("settings.json")).contains("bypassPermissions"));
+    // Not kept: the next start asks again before it skips anything.
+    assert!(!read(data.join("settings.json")).contains("bypassPermissions"));
     editor.press("mode", json!("Ask before acting"));
 
     // A past conversation is read back, then taken up where it was.
@@ -528,6 +532,11 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     let account = format!("CLAUDE_CONFIG_DIR={}", account.display());
     let copied = editor.hears("window/copy", "/login").to_string();
     assert!(copied.contains(&account), "{copied}");
+    let bin = home.join(".opencode/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_program(&bin.join("opencode"), "#!/bin/sh\nexit 1\n");
+    editor.press("reload", Value::Null);
+    editor.shows("account|OpenCode");
     editor.press("account|OpenCode", Value::Null);
     editor.shows("\"selected\":\"OpenCode\"");
 }
@@ -615,6 +624,67 @@ for line in sys.stdin:
         if prompt is not None: end()
     elif i is not None and what: out(id=i, result={})
 "#;
+
+/// A `claude` where `npm` puts it with nvm, which is not in the `PATH`.
+fn home_with_nvm() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join(".nvm/versions/node/v22.1.0/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(home.path().join(".claude/projects")).unwrap();
+    std::fs::create_dir_all(home.path().join("work")).unwrap();
+    write_program(&bin.join("claude"), FAKE);
+    home
+}
+
+fn write_program(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn what_goes_wrong_can_be_got_out_of() {
+    let home = home_with_nvm();
+    let work = home.path().join("work");
+    std::fs::write(work.join("notes.txt"), "before\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let log = home.path().join("log");
+    let mut editor = Editor::start(home.path(), data.path(), &log);
+    editor.yes = true;
+    editor.notify("event/workspaceChanged", json!({"folders": [work]}));
+    editor.notify("panel/opened", json!({"panel": "chat"}));
+    editor.press(&format!("folder|{}", work.display()), Value::Null);
+    editor.press("send", json!("hello"));
+    editor.shows("Hello from the fake.");
+
+    // It says nothing more: asked twice to stop, it is ended, and the next
+    // message takes the conversation up again.
+    editor.press("send", json!("hang now"));
+    editor.shows("\"stop\"");
+    editor.press("stop", Value::Null);
+    editor.shows("Force it to stop");
+    editor.press("stop", Value::Null);
+    editor.until("it is over", |e| !e.panel.contains("\"stop\""));
+    editor.press("send", json!("hello again"));
+    editor.until("it goes on", |e| {
+        e.panel.matches("Hello from the fake.").count() == 2
+    });
+    assert!(read(home.path().join("log.args")).contains("--resume 11111111-2222"));
+
+    // Allowed for this conversation: the next one asks again.
+    editor.press("send", json!("edit it"));
+    editor.shows("ask|req-1|always|0");
+    editor.press("ask|req-1|always|0", Value::Null);
+    editor.shows("\"selected\":\"Accept edits\"");
+    editor.until("it is over", |e| !e.panel.contains("\"stop\""));
+    editor.press("new", Value::Null);
+    editor.shows("\"selected\":\"Ask before acting\"");
+
+    // The folder went: that is what is said.
+    std::fs::remove_dir_all(&work).unwrap();
+    editor.press("send", json!("hello"));
+    editor.shows("is no longer there");
+    editor.shows("\"value\":\"hello\"");
+}
 
 #[test]
 fn a_conversation_with_another_agent() {

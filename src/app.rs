@@ -230,6 +230,7 @@ impl Ctx {
             state.changes = Default::default();
             state.held.clear();
             state.chat = Chat::default();
+            state.mode = state.picked_mode;
             state.sessions_open = false;
             state.loading = false;
             state.no_session();
@@ -409,6 +410,15 @@ impl Ctx {
             state.folder().map(Path::to_path_buf)
         };
         let Some(folder) = folder else { return };
+        if !folder.is_dir() {
+            let mut state = self.lock();
+            state.draft = message.to_string();
+            let gone = t!("ai.folder_gone", folder = folder.display());
+            state.chat.entries.push(Entry::Error(gone.into_owned()));
+            drop(state);
+            self.draw();
+            return;
+        }
         if !self.trusts(&folder) {
             self.lock().draft = message.to_string();
             self.draw();
@@ -438,7 +448,13 @@ impl Ctx {
             state.draft.clear();
         }
         if let Err(e) = claude.send(&protocol::user_message(message)) {
-            self.lock().chat.ended(&t!("ai.gone"), Some(e));
+            let old = {
+                let mut state = self.lock();
+                state.chat.ended(&t!("ai.gone"), Some(e));
+                state.generation += 1;
+                state.running.take()
+            };
+            drop(old);
         }
         self.draw();
     }
@@ -465,8 +481,28 @@ impl Ctx {
         match (busy, acp) {
             (false, _) => {}
             (true, true) => self.stop_acp(),
-            (true, false) => self.control(json!({"subtype": "interrupt"})),
+            (true, false) => self.stop_claude(),
         }
+    }
+
+    /// Asks `claude` to stop; asked again, it is ended.
+    fn stop_claude(&self) {
+        let ended = {
+            let mut state = self.lock();
+            if std::mem::replace(&mut state.chat.stopping, true) {
+                // The next message takes the conversation up again.
+                state.generation += 1;
+                state.chat.ended(&t!("ai.gone"), None);
+                Some(state.running.take())
+            } else {
+                None
+            }
+        };
+        if ended.is_none() {
+            self.control(json!({"subtype": "interrupt"}));
+        }
+        drop(ended);
+        self.draw();
     }
 
     /// The user picked a mode.
@@ -480,6 +516,10 @@ impl Ctx {
             (state.mode, restart, state.chat.busy)
         };
         if mode == old {
+            // That of the conversation only until now.
+            let mut state = self.lock();
+            state.picked_mode = mode;
+            state.save();
             return;
         }
         if restart && busy {
@@ -494,6 +534,7 @@ impl Ctx {
         let ended = {
             let mut state = self.lock();
             state.mode = mode;
+            state.picked_mode = mode;
             state.save();
             if restart {
                 // The next message takes the conversation up again.
@@ -535,7 +576,13 @@ impl Ctx {
                 self.draw();
             }
             Said::Event(Event::Unknown(id)) => {
-                let claude = self.lock().running.as_ref().map(|r| r.claude.clone());
+                let claude = {
+                    let state = self.lock();
+                    let running = state.running.as_ref();
+                    running
+                        .filter(|_| state.generation == generation)
+                        .map(|r| r.claude.clone())
+                };
                 if let Some(claude) = claude {
                     let _ = claude.send(&protocol::unsupported(&id));
                 }
@@ -932,6 +979,7 @@ impl Ctx {
                     });
             if let Some(said) = said {
                 self.host.copy(said);
+                self.host.notify(t!("ai.answer_copied"));
             }
             return;
         }
@@ -990,6 +1038,7 @@ impl Ctx {
                 let command = ui::login_command(&self.lock());
                 if let Some(command) = command {
                     self.host.copy(command);
+                    self.host.notify(t!("ai.copied"));
                 }
             }
             "browse" => {

@@ -46,10 +46,13 @@ fn room(state: &State) -> f32 {
     }
 }
 
+/// The width of the narrowest characters.
+const NARROWEST: f32 = 4.2;
+
 /// About the width of a text of the interface.
 fn text_width(text: &str) -> f32 {
     let wide = |c: char| match c {
-        'i' | 'j' | 'l' | 't' | 'f' | 'r' | ' ' | '.' | ',' | ':' | '\'' | '|' | '/' => 4.2,
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | ' ' | '.' | ',' | ':' | '\'' | '|' | '/' => NARROWEST,
         'm' | 'w' | '%' | '@' => 11.0,
         c if c.is_uppercase() => 9.0,
         c if c.is_ascii() || c.is_alphabetic() && (c as u32) < 0x2e80 => 7.0,
@@ -60,8 +63,19 @@ fn text_width(text: &str) -> f32 {
 
 /// On one line, no wider than `room`.
 fn one_line(text: &str, room: f32) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut line = visible(&line);
+    // What can't be seen is not measured: a text may be a whole log.
+    let most = (room / NARROWEST) as usize + 2;
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(word.chars().take(most));
+        if line.chars().count() >= most {
+            break;
+        }
+    }
+    let mut line: String = visible(&line).chars().take(most).collect();
     if text_width(&line) <= room {
         return line;
     }
@@ -447,32 +461,43 @@ fn work(acts: &[Act], first: usize, open: bool, room: f32, folder: &str) -> Node
     let is =
         |wanted: fn(&ToolState) -> bool| acts.iter().filter(move |a| a.state.is_some_and(wanted));
     let running = is(|s| *s == ToolState::Running).count() > 0;
-    let failed = is(|s| matches!(s, ToolState::Failed(_))).count();
+    let refused = t!("ai.denied");
+    let denied = acts
+        .iter()
+        .filter(|a| a.answer == Some(refused.as_ref()))
+        .count();
+    // Refused, it failed too: said once.
+    let failed = is(|s| matches!(s, ToolState::Failed(_)))
+        .filter(|a| a.answer != Some(refused.as_ref()))
+        .count();
     let end = if running {
         t!("ai.actions_running")
-    } else if failed == 0 && room < NARROW {
+    } else if failed + denied == 0 && room < NARROW {
         "✓".into()
-    } else if failed == 0 {
+    } else if failed + denied == 0 {
         t!("ai.actions_done")
     } else {
         "".into()
     };
-    // One pill: what went wrong first, else the answer they all had.
-    let mut answers = acts.iter().filter_map(|a| a.answer).map(answer_pill);
+    // One pill: what went wrong first, else the answer they all had (those
+    // that were not asked had none).
+    let mut answers = acts.iter().map(|a| a.answer.map(answer_pill));
+    let all = answers.next().flatten();
+    let all = all.filter(|one| answers.all(|a| a.as_ref() == Some(one)));
+    let same = failed == 0 && all.is_some();
+    let count = |key: &str, count: usize| (t!(key, count = count).into_owned(), Tone::Warn);
     let pill = if failed > 0 {
-        Some((
-            t!("ai.actions_failed", count = failed).into_owned(),
-            Tone::Warn,
-        ))
+        Some(count("ai.actions_failed", failed))
+    } else if denied > 0 && !same {
+        Some(count("ai.actions_denied", denied))
     } else {
-        answers.next().filter(|one| answers.all(|a| a == *one))
+        all
     };
     let beside = pill
         .as_ref()
         .map_or(0.0, |(text, _)| text_width(text) + 20.0);
     let left = room - text_width(&label) - text_width(&end) - beside - 60.0;
     let names = one_line(&format!("· {}", names.join(", ")), left.max(40.0));
-    let same = failed == 0 && pill.is_some();
     let mut head = tree_item("all", label)
         .detail(format!("{names} {end}"))
         .expandable()
@@ -588,13 +613,22 @@ fn line_count(request: &Request) -> Option<(usize, usize)> {
     let mut count = (0, 0);
     for (old, new) in pieces {
         let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-        let most = old.len().min(new.len());
-        let begin = (0..most).take_while(|i| old[*i] == new[*i]).count();
-        let end = (0..most - begin)
-            .take_while(|i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
-            .count();
-        count.0 += new.len() - begin - end;
-        count.1 += old.len() - begin - end;
+        // Drawn often: two files with nothing in common are not looked at
+        // for long.
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(10);
+        let found = similar::capture_diff_slices_deadline(
+            similar::Algorithm::Myers,
+            &old,
+            &new,
+            Some(soon),
+        );
+        for op in found
+            .iter()
+            .filter(|op| op.tag() != similar::DiffTag::Equal)
+        {
+            count.0 += op.new_range().len();
+            count.1 += op.old_range().len();
+        }
     }
     Some(count)
 }
@@ -1189,7 +1223,8 @@ fn usage(state: &State) -> Option<(f32, Node)> {
 /// Under the field: its keys, how full the conversation is, the button.
 fn foot(state: &State) -> Node {
     let send = if state.chat.busy {
-        button(t!("ai.stop"), "stop")
+        let again = state.chat.stopping || state.acp.stopping;
+        button(t!(if again { "ai.stop_now" } else { "ai.stop" }), "stop")
             .button_style(ButtonStyle::Danger)
             .icon("square")
             .with_label()
@@ -1283,6 +1318,11 @@ mod tests {
         assert_eq!(count(edit("a", "b\nc\nd")), Some((3, 1)));
         assert_eq!(count(edit("a\nb\nc", "a\nx\nc")), Some((1, 1)));
         assert_eq!(count(edit("a\na", "a")), Some((0, 1)));
+        // Far from each other: what is between is the same.
+        let lines: Vec<String> = (0..200).map(|i| format!("{i}.")).collect();
+        let old = lines.join("\n");
+        let new = old.replace("\n3.\n", "\nx\n").replace("\n190.\n", "\ny\n");
+        assert_eq!(count(edit(&old, &new)), Some((2, 2)));
         let many = serde_json::json!({"edits": [edit("a", "b"), edit("", "c")]});
         assert_eq!(count(many), Some((2, 1)));
         // A whole file, or the same piece wherever it is: not known.
@@ -1330,6 +1370,26 @@ mod tests {
         entries.push(ran("c", "cat x", ToolState::Failed("No such file".into())));
         assert!(drawn(&entries, false).contains("1 failed"));
         assert!(drawn(&entries, true).contains("No such file"));
+        // Only one was asked: the others were not refused.
+        let denied = t!("ai.denied").into_owned();
+        let mixed = [
+            ran("a", "ls", ToolState::Done),
+            ran("b", "cat y", ToolState::Done),
+            ran("c", "rm x", ToolState::Failed("no".into())),
+            answered("c", &denied),
+        ];
+        let said = drawn(&mixed, false);
+        assert!(
+            said.contains("1 denied") && !said.contains("failed"),
+            "{said}"
+        );
+        let allowed = [
+            ran("a", "ls", ToolState::Done),
+            ran("b", "cat y", ToolState::Done),
+            answered("b", &always),
+        ];
+        assert!(!drawn(&allowed, false).contains(&always));
+        assert!(drawn(&allowed, true).contains(&always));
         // Alone, it needs no line above it.
         let one = drawn(&entries[..2], false);
         assert!(
@@ -1357,6 +1417,14 @@ mod tests {
         assert_eq!(rows(120.0), [3, 1, 1]);
         assert_eq!(one_line("a\n  b", 100.0), "a b");
         assert!(text_width(&one_line(&"word ".repeat(40), 100.0)) <= 110.0);
+        assert!(one_line(&"i".repeat(400), 100.0).ends_with('…'));
+        // A log pasted: measured as a short text is.
+        let log = "some words of a log ".repeat(50_000);
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            one_line(&log, 300.0);
+        }
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
     }
 
     #[test]

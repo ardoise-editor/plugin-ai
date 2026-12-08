@@ -106,6 +106,16 @@ pub struct Acp {
     pub stopping: bool,
 }
 
+/// The mode the editor starts with: nothing is skipped unless it is confirmed
+/// again.
+fn kept_mode(mode: Mode) -> Mode {
+    if mode == Mode::Bypass {
+        Mode::Ask
+    } else {
+        mode
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub data_dir: PathBuf,
@@ -117,7 +127,10 @@ pub struct State {
     pub logins: BTreeMap<String, String>,
     /// What each agent offered to set the last time.
     pub offered: BTreeMap<String, Vec<Setting>>,
+    /// How Claude asks in the conversation, and how in the next ones: what is
+    /// allowed for a conversation ends with it.
     pub mode: Mode,
+    pub picked_mode: Mode,
     pub follow: bool,
     pub every_folder: bool,
     pub trusted: BTreeSet<PathBuf>,
@@ -291,7 +304,7 @@ impl State {
     pub fn settings(&self) -> Settings {
         Settings {
             account: self.key(),
-            mode: self.mode.name().into(),
+            mode: kept_mode(self.picked_mode).name().into(),
             follow: self.follow,
             every_folder: self.every_folder,
             trusted: self.trusted.clone(),
@@ -333,7 +346,8 @@ impl State {
             .iter()
             .position(|a| a.key() == settings.account)
             .unwrap_or(0);
-        self.mode = Mode::from_name(&settings.mode).unwrap_or_default();
+        self.mode = kept_mode(Mode::from_name(&settings.mode).unwrap_or_default());
+        self.picked_mode = self.mode;
         self.follow = settings.follow;
         self.every_folder = settings.every_folder;
         self.trusted = settings.trusted;
@@ -425,6 +439,23 @@ impl State {
 mod tests {
     use super::*;
     use crate::acp::agents::AcpAgent;
+
+    #[test]
+    fn skipping_everything_is_not_kept() {
+        let mut state = State {
+            picked_mode: Mode::Bypass,
+            ..State::default()
+        };
+        assert_eq!(state.settings().mode, "default");
+        // As an earlier version wrote it.
+        state.load(Settings {
+            mode: "bypassPermissions".into(),
+            ..Settings::default()
+        });
+        assert_eq!((state.mode, state.picked_mode), (Mode::Ask, Mode::Ask));
+        state.picked_mode = Mode::Plan;
+        assert_eq!(state.settings().mode, "plan");
+    }
 
     #[test]
     fn what_is_picked_for_an_agent_is_kept_but_how_it_asks() {
