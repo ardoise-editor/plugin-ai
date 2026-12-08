@@ -78,6 +78,8 @@ fn select_width(options: &[String]) -> f32 {
 }
 
 const BETWEEN: f32 = 6.0;
+/// Under it, the words that can be spared are.
+const NARROW: f32 = 420.0;
 
 /// Nodes with their widths, on as many rows as the room asks for: the editor
 /// does not wrap a row. `kept`: what is left free at the end of the first.
@@ -448,7 +450,7 @@ fn work(acts: &[Act], first: usize, open: bool, room: f32, folder: &str) -> Node
     let failed = is(|s| matches!(s, ToolState::Failed(_))).count();
     let end = if running {
         t!("ai.actions_running")
-    } else if failed == 0 && room < 420.0 {
+    } else if failed == 0 && room < NARROW {
         "✓".into()
     } else if failed == 0 {
         t!("ai.actions_done")
@@ -1149,29 +1151,43 @@ fn session_bar(state: &State) -> [Node; 2] {
     [flow(room, nodes, Some((90.0, follow))), note]
 }
 
-/// How full the conversation is, and what it cost.
-fn usage(state: &State) -> Node {
+/// How full the conversation is, and what it cost; with its width.
+fn usage(state: &State) -> Option<(f32, Node)> {
     let chat = &state.chat;
-    if chat.context_window == 0 {
-        return space(0.0);
+    let new = chat.session.is_none() && chat.entries.is_empty() && !state.is_acp();
+    if chat.context_window == 0 && !new {
+        return None;
     }
-    let percent = chat.context * 100 / chat.context_window;
-    let mut line = t!("ai.context_used", percent = percent).into_owned();
+    let percent = (chat.context * 100)
+        .checked_div(chat.context_window)
+        .unwrap_or_default();
+    let color = match percent {
+        0..=69 => ASKS,
+        70..=89 => EDITS,
+        _ => ALL,
+    };
+    let full = percent.min(100) as f32 * 0.4;
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 4'><rect width='40' height='4' rx='2' fill='{UNKNOWN}' fill-opacity='0.5'/><rect width='{full}' height='4' rx='2' fill='{color}'/></svg>"
+    );
+    let gauge = Node::Image {
+        svg,
+        height: Some(4.0),
+    };
+    let mut said = format!("{percent} %");
     if chat.total_cost() > 0.0 {
-        line.push_str(&format!(" · ${:.2}", chat.total_cost()));
+        said.push_str(&format!(" · ${:.2}", chat.total_cost()));
     }
-    muted(line)
+    if room(state) > NARROW {
+        said = format!("{} {said}", t!("ai.context"));
+    }
+    let width = 46.0 + text_width(&said);
+    let nodes = [column([gauge]).width(40.0), muted(said)];
+    Some((width, row(nodes).spacing(6.0)))
 }
 
-pub fn panel(state: &State) -> Node {
-    let who = state.who();
-    let [header, note] = session_bar(state);
-    let [place, sessions] = conversation_bar(state);
-    let waiting = if state.chat.pending() > 0 {
-        text(t!("ai.waiting_for_you", agent = who)).style(TextStyle::Error)
-    } else {
-        space(0.0)
-    };
+/// Under the field: its keys, how full the conversation is, the button.
+fn foot(state: &State) -> Node {
     let send = if state.chat.busy {
         button(t!("ai.stop"), "stop")
             .button_style(ButtonStyle::Danger)
@@ -1182,6 +1198,36 @@ pub fn panel(state: &State) -> Node {
             .button_style(ButtonStyle::Primary)
             .icon("play")
             .with_label()
+    };
+    let (beside, send) = with_width(send);
+    let usage = usage(state);
+    let left = room(state) - beside - usage.as_ref().map_or(0.0, |(width, _)| *width) - 24.0;
+    let hint = [t!("ai.enter_hint"), t!("ai.enter_hint_short")]
+        .into_iter()
+        .find(|hint| text_width(hint) <= left);
+    let mut nodes = vec![muted(hint.unwrap_or_default()), fill()];
+    nodes.extend(usage.map(|(_, node)| node));
+    nodes.push(send);
+    row(nodes).spacing(8.0)
+}
+
+/// The lines the field shows: those of its text, within reason.
+pub fn field_lines(state: &State) -> usize {
+    // As the editor draws it: 7.5 pixels a character, within its frame.
+    let cols = ((room(state) - 18.0) / 7.5).max(10.0) as usize;
+    let lines = state.draft.split('\n');
+    let lines: usize = lines.map(|l| l.chars().count() / cols + 1).sum();
+    lines.clamp(3, 10)
+}
+
+pub fn panel(state: &State) -> Node {
+    let who = state.who();
+    let [header, note] = session_bar(state);
+    let [place, sessions] = conversation_bar(state);
+    let waiting = if state.chat.pending() > 0 {
+        text(t!("ai.waiting_for_you", agent = who)).style(TextStyle::Error)
+    } else {
+        space(0.0)
     };
     let status = match &state.status {
         Some((parser, height)) => {
@@ -1213,8 +1259,8 @@ pub fn panel(state: &State) -> Node {
         waiting,
         editor("prompt", state.draft.clone(), "")
             .on_submit("send")
-            .height(78.0),
-        row([send, muted(t!("ai.enter_hint")), usage(state)]).spacing(8.0),
+            .height(field_lines(state) as f32 * 16.25 + 18.0),
+        foot(state),
         status,
     ])
     .spacing(6.0)

@@ -497,7 +497,10 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     // A new one takes up nothing.
     editor.press("new", Value::Null);
     editor.shows("What should Claude do?");
+    editor.press("prompt", json!("1\n2\n3\n4"));
+    editor.shows("\"height\":83.0,\"id\":\"prompt\"");
     editor.press("prompt", json!("being typed"));
+    editor.shows("\"height\":66.75,\"id\":\"prompt\"");
     editor.press("suggest|0", Value::Null);
     editor.shows("\"text\":\"Explain this project\"");
     editor.shows("Hello from the fake.");
@@ -680,7 +683,7 @@ fn a_conversation_with_another_agent() {
     editor.until("the model to be set", |_| sent("\"value\":\"m2\"") == 1);
     editor.press("send", json!("hello"));
     editor.shows("Hello with m2.");
-    editor.shows("Context used: 25 % · $0.50");
+    editor.shows("25 % · $0.50");
     editor.until("the end of the turn", idle);
     assert_eq!(sent("not supported: fs/read_text_file"), 1);
     assert_eq!(sent("session/new"), 3, "the one opened is the one used");

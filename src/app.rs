@@ -936,8 +936,18 @@ impl Ctx {
             return;
         }
         match action {
-            // Typed: kept, not drawn again.
-            "prompt" => self.lock().draft = value.unwrap_or_default().to_string(),
+            // Typed: kept, drawn again only when the field has to grow.
+            "prompt" => {
+                let grown = {
+                    let mut state = self.lock();
+                    let before = ui::field_lines(&state);
+                    state.draft = value.unwrap_or_default().to_string();
+                    ui::field_lines(&state) != before
+                };
+                if grown {
+                    self.draw();
+                }
+            }
             "send" => {
                 let message = match value {
                     // Enter gives the text; the button sends what is kept.
