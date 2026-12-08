@@ -1,13 +1,17 @@
-//! The AI plugin of Ardoise: Claude Code in a panel at the right. The chat,
-//! its permissions answered there, the accounts and the conversations, the
-//! status line, and the files it changes followed in the editor.
+//! The AI plugin of Ardoise: Claude Code, or another agent, in a panel at the
+//! right. The chat, its permissions answered there, the accounts and the
+//! conversations, the status line, and the files it changes followed in the
+//! editor.
 
+mod acp;
+mod agent;
 mod app;
 mod changes;
 mod chat;
 mod claude;
 mod folders;
 mod mention;
+mod process;
 mod settings;
 mod snapshot;
 mod state;
@@ -51,6 +55,48 @@ impl Ai {
         host.show_panel(PANEL);
         ctx.draw();
     }
+
+    /// Something is done in the settings page.
+    fn settings_event(&mut self, host: &Host, event: &UiEvent) {
+        let ctx = self.ctx(host);
+        let action = event.action.as_str();
+        if let Some(agent) = action.strip_prefix("copy|") {
+            if let Some(command) = settings::install(agent) {
+                host.copy(command);
+                host.notify(t!("ai.copied"));
+            }
+            return;
+        }
+        if let Some(agent) = action.strip_prefix("browse|") {
+            let title = t!("ai.settings_program");
+            let Ok(Some(path)) = host.pick_file(title, &[]) else {
+                return;
+            };
+            let mut state = ctx.lock();
+            let config = state.draft_configs.entry(agent.to_string()).or_default();
+            config.program = path.display().to_string();
+        } else if matches!(action, "ai" | "look") {
+            // One may have been installed since.
+            ctx.find_agents();
+            if let (true, Some(name)) = (action == "ai", event.text()) {
+                ctx.lock().settings_of = name.to_string();
+            }
+            host.render(SETTINGS, settings::view(&ctx.lock()));
+            return;
+        } else if !settings::change(&mut ctx.lock(), event) {
+            return;
+        }
+        let wait = ctx.lock().settings_wait;
+        if wait {
+            host.settings_pending(SETTINGS, ctx.lock().settings_pending());
+        } else {
+            ctx.keep_settings();
+        }
+        // A field is not drawn again at each key typed.
+        if !settings::is_field(action) {
+            host.render(SETTINGS, settings::view(&ctx.lock()));
+        }
+    }
 }
 
 impl Plugin for Ai {
@@ -62,12 +108,20 @@ impl Plugin for Ai {
             state.data_dir = params.data_dir.clone();
             state.workspace = params.workspace.clone();
             state.home = accounts::home();
-            let read = |name: &str| std::fs::read_to_string(params.data_dir.join(name)).ok();
-            state.accounts = accounts::detect(&state.home, read("accounts.json").as_deref());
-            state.limits = read("limits.json")
+        }
+        let read = |name: &str| std::fs::read_to_string(params.data_dir.join(name)).ok();
+        let settings: state::Settings = read("settings.json")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // Which are turned off, and where they are, is known first.
+        ctx.lock().configs = settings.agents.clone();
+        ctx.find_agents();
+        {
+            let mut state = ctx.lock();
+            state.offered = read("offered.json")
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            let settings = read("settings.json")
+            state.limits = read("limits.json")
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             state.load(settings);
@@ -104,15 +158,16 @@ impl Plugin for Ai {
     }
 
     fn panel_opened(&mut self, host: &Host, panel: &str) {
+        let ctx = self.ctx(host);
+        // One may have been installed since.
+        ctx.find_agents();
         if panel == SETTINGS {
-            let ctx = self.ctx(host);
             host.render(SETTINGS, settings::view(&ctx.lock()));
             return;
         }
         if panel != PANEL {
             return;
         }
-        let ctx = self.ctx(host);
         ctx.lock().shown = true;
         ctx.draw();
         ctx.reload_sessions();
@@ -130,19 +185,7 @@ impl Plugin for Ai {
         if event.panel == PANEL {
             self.ctx(host).ui_event(event);
         } else if event.panel == SETTINGS {
-            let ctx = self.ctx(host);
-            let text = event.text().unwrap_or_default().to_string();
-            let mut state = ctx.lock();
-            match event.action.as_str() {
-                "model" => state.draft_model = text,
-                "extra_args" => state.draft_extra_args = text,
-                _ => return,
-            }
-            if state.settings_wait {
-                host.settings_pending(SETTINGS, state.settings_pending());
-            } else {
-                state.settings_keep();
-            }
+            self.settings_event(host, event);
         }
     }
 
@@ -157,8 +200,10 @@ impl Plugin for Ai {
 
     fn settings_apply(&mut self, host: &Host, panel: &str) {
         if panel == SETTINGS {
-            self.ctx(host).lock().settings_keep();
+            let ctx = self.ctx(host);
+            ctx.keep_settings();
             host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, settings::view(&ctx.lock()));
         }
     }
 
@@ -222,6 +267,7 @@ impl Plugin for Ai {
         let ctx = self.ctx(host);
         let running = ctx.lock().running.take();
         drop(running);
+        ctx.end_acp();
     }
 }
 

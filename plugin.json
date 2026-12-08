@@ -4,8 +4,8 @@
   "version": "1.1.0",
   "api": 1,
   "description": {
-    "en": "Claude Code in a panel: a chat, its permissions, your accounts and conversations, and the files it changes",
-    "fr": "Claude Code dans un panneau : une discussion, ses autorisations, vos comptes et conversations, et les fichiers qu'il modifie"
+    "en": "Claude Code, or another agent (OpenCode, Codex, Gemini…), in a panel: a chat, its permissions, your accounts and conversations, and the files it changes",
+    "fr": "Claude Code, ou un autre agent (OpenCode, Codex, Gemini…), dans un panneau : une discussion, ses autorisations, vos comptes et conversations, et les fichiers qu'il modifie"
   },
   "author": "Ardoise Editor",
   "repository": "ardoise-editor/plugin-ai",
@@ -17,11 +17,11 @@
       { "id": "ai.show", "title": { "en": "AI: Show", "fr": "IA : afficher" } },
       { "id": "ai.new", "title": { "en": "AI: New Conversation", "fr": "IA : nouvelle conversation" } },
       { "id": "ai.stop", "title": { "en": "AI: Stop", "fr": "IA : arrêter" } },
-      { "id": "ai.send_file", "title": { "en": "Send the File to Claude", "fr": "Envoyer le fichier à Claude" }, "menus": ["file", "folder", "editor"] },
-      { "id": "ai.send_lines", "title": { "en": "Send These Lines to Claude", "fr": "Envoyer ces lignes à Claude" }, "menus": ["editor"] }
+      { "id": "ai.send_file", "title": { "en": "Send the File to the AI", "fr": "Envoyer le fichier à l'IA" }, "menus": ["file", "folder", "editor"] },
+      { "id": "ai.send_lines", "title": { "en": "Send These Lines to the AI", "fr": "Envoyer ces lignes à l'IA" }, "menus": ["editor"] }
     ],
     "panels": [
-      { "id": "chat", "title": { "en": "AI — Claude", "fr": "IA — Claude" }, "icon": "", "location": "right" },
+      { "id": "chat", "title": { "en": "AI", "fr": "IA" }, "icon": "", "location": "right" },
       { "id": "settings", "title": { "en": "AI", "fr": "IA" }, "location": "settings" }
     ]
   }

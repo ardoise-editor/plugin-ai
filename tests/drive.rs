@@ -6,7 +6,7 @@
 
 use std::io::BufReader;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -72,6 +72,46 @@ struct Editor {
 }
 
 impl Editor {
+    /// The plugin started, and told where it is.
+    fn start(home: &Path, data: &Path, log: &Path) -> Editor {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ai-plugin"))
+            .env("HOME", home)
+            .env("FAKE_LOG", log)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let to = child.stdin.take().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, from) = channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = read_message(&mut out) {
+                if tx.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut editor = Editor {
+            child,
+            to,
+            from,
+            yes: false,
+            panel: String::new(),
+            drafts: Vec::new(),
+            status: None,
+            heard: Vec::new(),
+            active: Value::Null,
+            picked: Value::Null,
+        };
+        editor.send(Message::request(
+            1,
+            "initialize",
+            json!({"api": 1, "app_version": "2.11.0", "settings": {"locale": "en", "dark": true},
+                   "workspace": [], "plugin_dir": env!("CARGO_MANIFEST_DIR"), "data_dir": data}),
+        ));
+        editor
+    }
+
     fn send(&mut self, message: Message) {
         write_message(&mut self.to, &message).unwrap();
     }
@@ -204,8 +244,12 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     std::fs::create_dir_all(&kept).unwrap();
     std::fs::write(
         kept.join("aaaaaaaa-old.jsonl"),
-        json!({"type": "user", "cwd": project, "message": {"content": "An old question"}})
-            .to_string(),
+        [
+            json!({"type": "user", "cwd": project, "message": {"content": "An old question"}}),
+            json!({"type": "assistant", "message": {"model": "claude-sonnet-5-5", "content": []}}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n"),
     )
     .unwrap();
     std::fs::write(
@@ -215,41 +259,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     .unwrap();
 
     let log = root.join("fake");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-plugin"))
-        .env("HOME", &home)
-        .env("FAKE_LOG", &log)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let to = child.stdin.take().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let (tx, from) = channel();
-    std::thread::spawn(move || {
-        while let Ok(Some(message)) = read_message(&mut out) {
-            if tx.send(message).is_err() {
-                break;
-            }
-        }
-    });
-    let mut editor = Editor {
-        child,
-        to,
-        from,
-        yes: false,
-        panel: String::new(),
-        drafts: Vec::new(),
-        status: None,
-        heard: Vec::new(),
-        active: Value::Null,
-        picked: Value::Null,
-    };
-    editor.send(Message::request(
-        1,
-        "initialize",
-        json!({"api": 1, "app_version": "2.11.0", "settings": {"locale": "en", "dark": true},
-               "workspace": [], "plugin_dir": env!("CARGO_MANIFEST_DIR"), "data_dir": data}),
-    ));
+    let mut editor = Editor::start(&home, &data, &log);
     editor.notify("panel/opened", json!({"panel": "chat"}));
     // The home folder at first, whatever is open.
     editor.shows("\"selected\":\"Home · ~\"");
@@ -269,6 +279,12 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     editor.press("folder", json!(format!("Project · {}", project.display())));
     editor.shows("An old question");
 
+    // The model of the settings is for the new conversations.
+    editor.notify(
+        "ui/event",
+        json!({"panel": "settings", "action": "model", "value": "haiku"}),
+    );
+
     // A folder not trusted: nothing runs.
     editor.press("send", json!("edit the notes"));
     editor.hears("window/confirm", "Do you trust this folder?");
@@ -287,6 +303,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     let args = read(log.with_extension("args"));
     assert!(args.contains("--permission-prompt-tool stdio"), "{args}");
     assert!(args.contains("--permission-mode default"), "{args}");
+    assert!(args.contains("--model haiku"), "{args}");
     assert!(!args.contains("dangerously"), "{args}");
     assert_eq!(
         read(log.with_extension("account")).trim(),
@@ -429,6 +446,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     let last = args.lines().last().unwrap();
     assert!(last.contains("--dangerously-skip-permissions"), "{last}");
     assert!(last.contains("--resume 11111111-2222"), "{last}");
+    assert!(last.contains("--model claude-opus-5-5"), "its own: {last}");
     assert!(read(data.join("settings.json")).contains("bypassPermissions"));
     editor.press("mode", json!("Ask before acting"));
 
@@ -454,7 +472,7 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
         args.lines()
             .last()
             .unwrap()
-            .contains("--resume aaaaaaaa-old"),
+            .contains("--resume aaaaaaaa-old --model claude-sonnet-5-5"),
         "{args}"
     );
 
@@ -483,4 +501,339 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     editor.shows("Hello from the fake.");
     let args = read(log.with_extension("args"));
     assert!(!args.lines().last().unwrap().contains("--resume"), "{args}");
+    assert!(args.trim_end().ends_with("--model haiku"), "{args}");
+}
+
+/// An agent that speaks the Agent Client Protocol: it has to be logged in,
+/// offers two models, and edits `notes.txt` only when allowed.
+const AGENT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+log = open(os.environ["FAKE_LOG"] + ".acp", "a")
+logged = False
+model, mode, cwd, prompt = "m1", "ask", "", None
+def out(**m):
+    print(json.dumps(dict(jsonrpc="2.0", **m)), flush=True)
+def update(session, **u):
+    out(method="session/update", params=dict(sessionId=session, update=u))
+def settings():
+    pick = lambda i, now, *v: dict(id=i, name=i.title(), category=i, type="select", currentValue=now,
+        options=[dict(value=x, name=x.upper()) for x in v])
+    return [pick("mode", mode, "ask", "yolo"), pick("model", model, "m1", "m2")]
+def say(session, text, kind="agent_message_chunk"):
+    update(session, sessionUpdate=kind, content=dict(type="text", text=text))
+def end(why="end_turn"):
+    global prompt
+    out(id=prompt, result=dict(stopReason=why)); prompt = None
+for line in sys.stdin:
+    log.write(line); log.flush()
+    m = json.loads(line); p = m.get("params") or {}; i = m.get("id"); what = m.get("method")
+    s = p.get("sessionId")
+    if what == "initialize":
+        print("starting: not a message", flush=True)
+        out(id=i, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True,
+            sessionCapabilities=dict(list={}, close={}, delete={})), authMethods=[dict(id="key", name="Use a key")]))
+    elif what == "authenticate":
+        logged = True; out(id=i, result={})
+    elif what == "session/list":
+        out(id=i, result=dict(sessions=[dict(sessionId="old-one", cwd=cwd or p.get("cwd", "/"),
+            title="An old talk", updatedAt="2026-01-02T03:04:05Z")], nextCursor="again"))
+    elif what in ("session/new", "session/load") and not logged:
+        out(id=i, error=dict(code=-32000, message="Authentication required"))
+    elif what == "session/new":
+        cwd, model, mode = p["cwd"], "m1", "ask"
+        out(id=i, result=dict(sessionId="new-" + str(os.getpid()), configOptions=settings()))
+    elif what == "session/load":
+        cwd = p["cwd"]
+        say(s, "What was ", "user_message_chunk"); say(s, "asked", "user_message_chunk")
+        update(s, sessionUpdate="tool_call", toolCallId="past", kind="edit", title="edit", status="completed",
+            content=[dict(type="diff", path=cwd + "/notes.txt", oldText="a", newText="b")])
+        say(s, "What was answered"); out(id=i, result=dict(configOptions=settings()))
+    elif what == "session/set_config_option":
+        if p["configId"] == "model": model = p["value"]
+        else: mode = p["value"]
+        out(id=i, result=dict(configOptions=settings()))
+    elif what == "session/prompt":
+        prompt, text = i, p["prompt"][0]["text"]
+        if "edit" in text:
+            say(s, "I will "); say(s, "**edit**.")
+            tool = str(time.time())
+            update(s, sessionUpdate="tool_call", toolCallId=tool, name="edit", title="edit", kind="edit", status="pending")
+            out(id="ask-1", method="session/request_permission", params=dict(sessionId=s,
+                toolCall=dict(toolCallId=tool, rawInput=dict(path="notes.txt"),
+                    content=[dict(type="diff", path=cwd + "/notes.txt", oldText="before", newText="after")]),
+                options=[dict(optionId="yes", name="Allow once", kind="allow_once"),
+                    dict(optionId="ever", name="Always allow edits here", kind="allow_always"),
+                    dict(optionId="no", name="Reject", kind="reject_once")]))
+        elif "shell" in text:
+            update(s, sessionUpdate="tool_call", toolCallId="sh", kind="execute", title="echo",
+                status="in_progress", rawInput=dict(command="echo B=2 >> .env"))
+            time.sleep(0.4); open(cwd + "/.env", "a").write("B=2\n")
+            update(s, sessionUpdate="tool_call_update", toolCallId="sh", status="completed"); end()
+        elif "wait" in text: say(s, "Waiting.")
+        elif "crash" in text: sys.stderr.write("out of luck\n"); sys.exit(3)
+        else:
+            out(id="fs", method="fs/read_text_file", params=dict(sessionId=s, path="/x"))
+            update(s, sessionUpdate="usage_update", used=50, size=200, cost=dict(amount=0.5, currency="USD"))
+            say(s, "Hello with " + model + "."); end()
+    elif what == "session/cancel":
+        if prompt is not None: end("cancelled")
+    elif what is None and i == "ask-1":
+        choice = m["result"]["outcome"].get("optionId")
+        if choice in ("yes", "ever"):
+            text = open(cwd + "/notes.txt").read().replace("before", "after")
+            open(cwd + "/notes.txt", "w").write(text)
+        update(s or "new-" + str(os.getpid()), sessionUpdate="tool_call_update", toolCallId=tool,
+            status="completed" if choice in ("yes", "ever") else "failed")
+        if prompt is not None: end()
+    elif i is not None and what: out(id=i, result={})
+"#;
+
+#[test]
+fn a_conversation_with_another_agent() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let [home, data, project] = ["home", "data", "project"].map(|n| root.join(n));
+    for dir in [&home, &data, &project] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let agent = root.join("agent");
+    std::fs::write(&agent, AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(project.join("notes.txt"), "first\nbefore\n").unwrap();
+    std::fs::write(
+        data.join("agents.json"),
+        json!([{"name": "Tester", "command": [agent]}]).to_string(),
+    )
+    .unwrap();
+    let log = root.join("fake");
+    let sent = |needle: &str| read(log.with_extension("acp")).matches(needle).count();
+    let idle = |e: &Editor| e.panel.contains("\"action\":\"send\"");
+
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("event/workspaceChanged", json!({"folders": [project]}));
+    editor.notify("panel/opened", json!({"panel": "chat"}));
+    editor.shows("\"Tester\"");
+    assert_eq!(sent("initialize"), 0, "not started before it is picked");
+    editor.press("folder", json!(format!("Project · {}", project.display())));
+    editor.press("account", json!("Tester"));
+    editor.shows("Write what Tester has to do.");
+    editor.shows("Tester decides by itself");
+    editor.shows("An old talk");
+
+    // A folder not trusted: no conversation is opened in it.
+    editor.press("send", json!("hello"));
+    editor.hears("window/confirm", "Tester may apply its settings");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(sent("session/new"), 0);
+
+    // Not logged in: said, with the way to; what was typed stays.
+    editor.yes = true;
+    editor.press("send", json!("hello"));
+    editor.shows("Tester needs you to log in.");
+    editor.shows("Authentication required");
+    editor.shows("\"value\":\"hello\"");
+    // Asked for its models, it is said to start, until it refuses.
+    let starting = |e: &Editor| e.panel.contains("Tester is starting");
+    editor.press("connect", Value::Null);
+    editor.until("the wait to be said", starting);
+    assert!(!editor.panel.contains("\"action\":\"connect\""));
+    editor.until("the button to be back", |e| {
+        !starting(e) && e.panel.contains("\"action\":\"connect\"")
+    });
+    editor.press("login|key", Value::Null);
+    editor.hears("window/notify", "Logged in");
+
+    // Its models are known before anything is said; one is picked.
+    editor.press("connect", Value::Null);
+    editor.until("the wait to be said", starting);
+    editor.shows("setting|model");
+    editor.until("the end of the wait", |e| !starting(e));
+    editor.shows("Write what Tester has to do.");
+    editor.press("setting|model", json!("M2"));
+    editor.until("the model to be set", |_| sent("\"value\":\"m2\"") == 1);
+    editor.press("send", json!("hello"));
+    editor.shows("Hello with m2.");
+    editor.shows("Context used: 25 % · $0.50");
+    editor.until("the end of the turn", idle);
+    assert_eq!(sent("not supported: fs/read_text_file"), 1);
+    assert_eq!(sent("session/new"), 3, "the one opened is the one used");
+
+    // An edit waits in the chat, is seen, then allowed.
+    editor.press("send", json!("edit the notes"));
+    editor.shows("Tester asks to use edit");
+    editor.shows("Always allow edits here");
+    let styled = editor.panel.matches("\"style\":\"accent\"").count();
+    assert_eq!(styled, 1, "it is seen as a button: {}", editor.panel);
+    editor.shows("I will **edit**.");
+    let asked = |e: &Editor, choice: usize| {
+        let at = e.panel.find("ask|p").unwrap();
+        let id = e.panel[at..].split('|').nth(1).unwrap().to_string();
+        format!("ask|{id}|choose|{choice}")
+    };
+    let diff = asked(&editor, 0).replace("choose|0", "diff");
+    editor.press(&diff, Value::Null);
+    let shown = editor.hears("editor/openDiff", "proposed");
+    assert!(shown.to_string().contains("first\\nafter"), "{shown}");
+    assert_eq!(read(project.join("notes.txt")), "first\nbefore\n");
+    let allow = asked(&editor, 0);
+    editor.press(&allow, Value::Null);
+    let base = editor.hears("editor/setBase", "notes.txt");
+    assert_eq!(
+        base["text"], "first\nbefore\n",
+        "a piece was said: the whole is found"
+    );
+    editor.shows("🔒 edit — Allow");
+    editor.shows("Changed files (1)");
+    editor.until("the end of the turn", idle);
+
+    // Refused: nothing is written.
+    std::fs::write(project.join("notes.txt"), "before\n").unwrap();
+    editor.press("send", json!("edit again"));
+    editor.until("the question", |e| e.panel.contains("|choose|2"));
+    let deny = asked(&editor, 2);
+    editor.press(&deny, Value::Null);
+    editor.shows("🔒 edit — Deny");
+    editor.until("the end of the turn", idle);
+    assert_eq!(read(project.join("notes.txt")), "before\n");
+
+    // A command: what it wrote is found, and compared.
+    std::fs::write(project.join(".env"), "A=1\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    editor.heard.clear();
+    editor.press("send", json!("use the shell"));
+    let base = editor.hears("editor/setBase", ".env");
+    assert_eq!(base["text"], "A=1\n");
+    editor.until("the end of the turn", idle);
+
+    // Stopped while a permission waits: it is told, and nothing is written.
+    editor.press("send", json!("edit and stop"));
+    editor.until("the question", |e| e.panel.contains("|choose|2"));
+    editor.press("stop", Value::Null);
+    editor.until("the end of the turn", idle);
+    editor.until("the cancellation", |_| sent("\"cancelled\"") == 1);
+    assert_eq!(sent("session/cancel"), 1);
+    assert_eq!(read(project.join("notes.txt")), "before\n");
+
+    // It crashes: why is said, and the next message takes it up again
+    // without showing the past twice.
+    editor.press("send", json!("crash"));
+    editor.shows("out of luck");
+    editor.until("the end of the turn", idle);
+    editor.press("send", json!("hello"));
+    editor.until("it to be opened again", |_| sent("session/load") == 2);
+    editor.until("its answer", |e| e.panel.matches("Hello with").count() == 2);
+    assert!(!editor.panel.contains("What was answered"));
+    assert_eq!(sent("authenticate"), 2, "logged in again by itself");
+    editor.until("the end of the turn", idle);
+
+    // A mode is for a conversation only, the model for the next ones too.
+    editor.press("setting|mode", json!("YOLO"));
+    editor.until("the mode", |_| sent("\"value\":\"yolo\"") == 1);
+    editor.press("new", Value::Null);
+    editor.shows("Write what Tester has to do.");
+    editor.shows("\"selected\":\"ASK\"");
+    let kept = read(data.join("settings.json"));
+    assert!(kept.contains("\"model\": \"m2\""), "{kept}");
+    assert!(!kept.contains("yolo"), "{kept}");
+    editor.press("send", json!("hello"));
+    editor.shows("Hello with m2.");
+    editor.until("the end of the turn", idle);
+    assert_eq!(sent("\"value\":\"yolo\""), 1);
+
+    // A past conversation is said back; nothing follows from it.
+    editor.heard.clear();
+    let label = {
+        let page: Value = serde_json::from_str(&editor.panel).unwrap();
+        let options = page["children"][2]["children"][2]["options"].clone();
+        let found = options.as_array().unwrap().iter().filter_map(Value::as_str);
+        let mut found = found.filter(|o| o.contains("An old talk"));
+        found.next().unwrap().to_string()
+    };
+    editor.press("session", json!(label));
+    editor.shows("What was answered");
+    editor.shows("\"text\":\"What was asked\"");
+    for _ in 0..10 {
+        editor.pump();
+    }
+    assert!(!editor.heard.iter().any(|(m, _)| m.starts_with("editor/")));
+    assert!(!editor.panel.contains("Changed files"));
+
+    // Back to Claude: its modes are there, the agent is ended.
+    editor.press("account", json!("Claude"));
+    editor.shows("Ask before acting");
+    editor.shows("Write what Claude has to do.");
+}
+
+#[test]
+fn the_settings_of_an_agent_reach_the_chat() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let [home, data] = ["home", "data"].map(|n| root.join(n));
+    for dir in [&home, &data] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let agent = root.join("my-codex");
+    std::fs::write(&agent, AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("fake");
+    let on_page = |e: &mut Editor, action: &str, value: Value| {
+        e.notify(
+            "ui/event",
+            json!({"panel": "settings", "action": action, "value": value}),
+        );
+    };
+    let page = |e: &mut Editor, what: &str| {
+        e.notify("panel/opened", json!({"panel": "settings"}));
+        on_page(e, "ai", json!("Codex"));
+        e.until(what, |e| e.panel.contains("program|Codex"));
+    };
+    let chat = |e: &mut Editor| {
+        e.notify("panel/opened", json!({"panel": "chat"}));
+        e.until("the chat", |e| e.panel.contains("\"id\":\"account\""));
+    };
+
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("settings/mode", json!({"draft": true}));
+    page(&mut editor, "the page of Codex");
+
+    // The command that installs it is copied, not run.
+    on_page(&mut editor, "copy|Codex", Value::Null);
+    editor.until("the command", |e| {
+        e.heard
+            .iter()
+            .any(|(_, p)| p["text"] == "npm install -g @agentclientprotocol/codex-acp")
+    });
+
+    // Its program is picked: it waits for Apply, then the chat offers it.
+    editor.picked = json!(agent);
+    on_page(&mut editor, "browse|Codex", Value::Null);
+    editor.hears("settings/pending", "\"count\":1");
+    assert!(!data.join("settings.json").exists());
+    editor.notify("settings/apply", json!({"panel": "settings"}));
+    editor.hears("settings/pending", "\"count\":0");
+    assert!(read(data.join("settings.json")).contains("my-codex"));
+    chat(&mut editor);
+    assert!(editor.panel.contains("\"Codex\""), "{}", editor.panel);
+
+    // Started again, the plugin finds it there, and starts it.
+    drop(editor);
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("settings/mode", json!({"draft": true}));
+    chat(&mut editor);
+    editor.press("account", json!("Codex"));
+    editor.shows("Write what Codex has to do.");
+    editor.until("it to be started", |_| {
+        log.with_extension("acp").exists() && read(log.with_extension("acp")).contains("initialize")
+    });
+    editor.press("account", json!("Claude"));
+    editor.shows("Write what Claude has to do.");
+
+    // Turned off: no longer offered.
+    page(&mut editor, "the page of Codex again");
+    on_page(&mut editor, "on|Codex", json!(false));
+    editor.hears("settings/pending", "\"count\":1");
+    editor.notify("settings/apply", json!({"panel": "settings"}));
+    editor.hears("settings/pending", "\"count\":0");
+    chat(&mut editor);
+    assert!(!editor.panel.contains("\"Codex\""), "{}", editor.panel);
 }

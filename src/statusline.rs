@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::agent::{Limits, Window};
 use crate::chat::Chat;
 use crate::claude::accounts::Account;
-use crate::claude::protocol::{Limits, Window};
 
 const WAIT: Duration = Duration::from_secs(5);
 /// The height of a line of a screen of the editor, and what is around.

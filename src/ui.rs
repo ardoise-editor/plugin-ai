@@ -6,10 +6,11 @@ use ardoise_plugin::ui::*;
 use rust_i18n::t;
 use serde_json::Value;
 
+use crate::acp::protocol::Login;
+use crate::agent::{Agent, Choice, Kind, Request, Session, ToolUse};
 use crate::changes;
 use crate::chat::{summary, Answers, Entry, ToolState};
-use crate::claude::history::Session;
-use crate::claude::protocol::{Mode, Request, ToolUse};
+use crate::claude::protocol::Mode;
 use crate::state::State;
 
 /// The pieces of the conversation drawn, the last ones.
@@ -158,14 +159,41 @@ pub fn rule_label(rule: &Value) -> String {
     format!("{} : {} — {place}", t!("ai.always"), visible(&what))
 }
 
+/// An answer another agent offers: in the words of the plugin when it is the
+/// plain one, else in its own, which say how far it goes.
+pub fn choice_label(choice: &Choice, all: &[Choice]) -> String {
+    let alone = all.iter().filter(|c| c.kind == choice.kind).count() == 1;
+    match choice.kind.as_str() {
+        "allow_once" if alone => t!("ai.allow").into_owned(),
+        "reject_once" if alone => t!("ai.deny").into_owned(),
+        // As OpenCode names it: it says no more than that.
+        "allow_always" if alone && choice.name == "Always allow" => {
+            t!("ai.allow_always").into_owned()
+        }
+        _ => visible(&choice.name),
+    }
+}
+
 /// What a tool asks to do, in full.
 fn asked(request: &Request) -> Vec<Node> {
-    let input = &request.input;
-    let said = |key: &str| input[key].as_str().unwrap_or_default();
-    let whole = match request.tool.as_str() {
-        "Bash" => said("command").to_string(),
-        "Edit" | "Write" | "MultiEdit" => said("file_path").to_string(),
-        _ => serde_json::to_string_pretty(input).unwrap_or_default(),
+    let input = &request.tool.input;
+    let whole = match (request.tool.kind, request.tool.command()) {
+        (Kind::Command, Some(command)) => command,
+        _ if !request.diffs.is_empty() => {
+            let mut files: Vec<String> = Vec::new();
+            for diff in &request.diffs {
+                let file = diff.path.display().to_string();
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+            files.join("\n")
+        }
+        _ => match (request.tool.name.as_str(), input["file_path"].as_str()) {
+            ("Edit" | "Write" | "MultiEdit", Some(file)) => file.to_string(),
+            _ if input.is_null() => request.tool.title.clone(),
+            _ => serde_json::to_string_pretty(input).unwrap_or_default(),
+        },
     };
     let long = whole.chars().count() > MOST_ASKED;
     let shown: String = whole.chars().take(MOST_ASKED).collect();
@@ -178,7 +206,7 @@ fn asked(request: &Request) -> Vec<Node> {
 
 fn question_card(request: &Request, answers: &Answers) -> Vec<Node> {
     let id = &request.id;
-    let questions = request.input["questions"]
+    let questions = request.tool.input["questions"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -242,18 +270,74 @@ fn question_card(request: &Request, answers: &Answers) -> Vec<Node> {
     nodes
 }
 
-fn ask_card(request: &Request, answers: &Answers, why: &str) -> Node {
+/// A permission another agent asks: its own answers, none with a reason.
+fn choice_card(request: &Request, who: &str) -> Vec<Node> {
+    let id = &request.id;
+    let mut nodes = vec![heading(t!(
+        "ai.asks_permission",
+        agent = who,
+        tool = visible(&request.tool.name)
+    ))];
+    nodes.extend(asked(request));
+    if !request.description.is_empty() {
+        // A plan to approve, or more on what it does.
+        nodes.push(markdown(visible(&request.description)));
+    }
+    if !request.diffs.is_empty() {
+        nodes.push(
+            button(t!("ai.see_change"), format!("ask|{id}|diff"))
+                .icon("file")
+                .with_label(),
+        );
+    }
+    let buttons = request.choices.iter().enumerate().map(|(i, choice)| {
+        button(
+            choice_label(choice, &request.choices),
+            format!("ask|{id}|choose|{i}"),
+        )
+        .button_style(match choice.kind.as_str() {
+            "allow_once" => ButtonStyle::Primary,
+            "reject_once" | "reject_always" => ButtonStyle::Danger,
+            _ => ButtonStyle::Accent,
+        })
+    });
+    nodes.push(column(buttons).spacing(4.0));
+    nodes
+}
+
+fn login_card(why: &str, logins: &[Login], who: &str) -> Node {
+    let mut nodes = vec![
+        text(t!("ai.login_needed", agent = who)).style(TextStyle::Error),
+        muted(visible(why)),
+        muted(t!("ai.login_hint", agent = who)),
+    ];
+    for login in logins {
+        nodes.push(
+            button(visible(&login.name), format!("login|{}", login.id))
+                .button_style(ButtonStyle::Outline),
+        );
+        if !login.description.is_empty() {
+            nodes.push(muted(visible(&login.description)));
+        }
+    }
+    column(nodes).spacing(4.0)
+}
+
+fn ask_card(request: &Request, answers: &Answers, why: &str, who: &str) -> Node {
     let id = &request.id;
     let refusal = || {
         input(format!("ask|{id}|why"), why, t!("ai.why_refused"))
             .on_submit(format!("ask|{id}|deny"))
     };
     let mut nodes = vec![separator()];
-    match request.tool.as_str() {
+    match request.tool.name.as_str() {
+        _ if !request.choices.is_empty() => nodes.extend(choice_card(request, who)),
         "AskUserQuestion" => nodes.extend(question_card(request, answers)),
         "ExitPlanMode" => {
             nodes.push(heading(t!("ai.plan_ready")));
-            nodes.push(markdown(request.input["plan"].as_str().unwrap_or_default()));
+            nodes.push(markdown(
+                request.tool.input["plan"].as_str().unwrap_or_default(),
+            ));
             nodes.push(refusal());
             nodes.push(
                 column([
@@ -266,12 +350,12 @@ fn ask_card(request: &Request, answers: &Answers, why: &str) -> Node {
             );
         }
         tool => {
-            nodes.push(heading(t!("ai.asks_permission", tool = tool)));
+            nodes.push(heading(t!("ai.asks_permission", agent = who, tool = tool)));
             if !request.description.is_empty() {
                 nodes.push(muted(visible(&request.description)));
             }
             nodes.extend(asked(request));
-            if changes::writes(tool) {
+            if request.tool.kind == Kind::Write {
                 nodes.push(
                     button(t!("ai.see_change"), format!("ask|{id}|diff"))
                         .icon("file")
@@ -291,7 +375,7 @@ fn ask_card(request: &Request, answers: &Answers, why: &str) -> Node {
             for (i, rule) in request.suggestions.iter().enumerate() {
                 nodes.push(
                     button(rule_label(rule), format!("ask|{id}|always|{i}"))
-                        .button_style(ButtonStyle::Ghost),
+                        .button_style(ButtonStyle::Accent),
                 );
             }
         }
@@ -302,15 +386,16 @@ fn ask_card(request: &Request, answers: &Answers, why: &str) -> Node {
 
 fn conversation(state: &State) -> Node {
     let entries = &state.chat.entries;
+    let who = state.who();
     let first = entries.len().saturating_sub(SHOWN);
     let mut nodes = Vec::new();
     if entries.is_empty() {
         nodes.push(muted(if state.loading {
             t!("ai.loading")
-        } else if state.chat.session.is_some() {
+        } else if state.chat.session.is_some() && !state.acp.unused {
             t!("ai.resumed_empty")
         } else {
-            t!("ai.empty")
+            t!("ai.empty", agent = who)
         }));
     }
     if first > 0 {
@@ -321,7 +406,7 @@ fn conversation(state: &State) -> Node {
             Entry::User(said) => {
                 column([space(4.0), heading(t!("ai.you")), text(said.clone())]).spacing(2.0)
             }
-            Entry::Claude {
+            Entry::Answer {
                 text: said,
                 writing,
             } => {
@@ -340,17 +425,18 @@ fn conversation(state: &State) -> Node {
                 answers,
                 why,
                 answer: None,
-            } => ask_card(request, answers, why),
+            } => ask_card(request, answers, why, &who),
             Entry::Ask {
                 request,
                 answer: Some(answer),
                 ..
-            } => muted(format!("🔒 {} — {answer}", request.tool)),
+            } => muted(format!("🔒 {} — {answer}", visible(&request.tool.name))),
+            Entry::Login { why, logins } => login_card(why, logins, &who),
             Entry::Error(said) => text(said.clone()).style(TextStyle::Error),
         });
     }
     if state.chat.busy && state.chat.pending() == 0 {
-        nodes.push(muted(t!("ai.working")));
+        nodes.push(muted(t!("ai.working", agent = who)));
     }
     scroll(column(nodes).spacing(8.0)).stick_to_bottom()
 }
@@ -392,16 +478,73 @@ fn changed_files(state: &State) -> Node {
     column(nodes).spacing(2.0)
 }
 
+/// What another agent offers to set (its model first), and that it decides
+/// when to ask.
+fn agent_settings(state: &State) -> Node {
+    let mut settings: Vec<_> = state
+        .acp
+        .settings
+        .iter()
+        .filter(|s| s.values.len() > 1)
+        .collect();
+    settings.sort_by_key(|s| s.category != "model");
+    let mut nodes: Vec<Node> = settings
+        .into_iter()
+        .map(|s| {
+            let labels = s.values.iter().map(|(_, label)| label.clone());
+            row([
+                muted(match s.category.as_str() {
+                    "model" => t!("ai.model").into_owned(),
+                    "mode" => t!("ai.mode").into_owned(),
+                    _ => visible(&s.name),
+                }),
+                select(format!("setting|{}", s.id), labels, s.label()),
+            ])
+            .spacing(6.0)
+        })
+        .collect();
+    if state.acp.connecting == Some(state.generation) {
+        nodes.push(muted(t!("ai.connecting", agent = state.who())));
+    } else if nodes.is_empty() && !state.acp.open {
+        nodes.push(button(t!("ai.connect"), "connect").button_style(ButtonStyle::Outline));
+    }
+    nodes.push(muted(t!("ai.agent_decides", agent = state.who())));
+    column(nodes).spacing(4.0)
+}
+
+/// How full the conversation is, and what it cost.
+fn usage(state: &State) -> Node {
+    let chat = &state.chat;
+    if chat.context_window == 0 {
+        return space(0.0);
+    }
+    let percent = chat.context * 100 / chat.context_window;
+    let mut line = t!("ai.context_used", percent = percent).into_owned();
+    if chat.total_cost() > 0.0 {
+        line.push_str(&format!(" · ${:.2}", chat.total_cost()));
+    }
+    muted(line)
+}
+
 pub fn panel(state: &State) -> Node {
-    let account = state.account().map(|a| a.name.clone());
-    let accounts = state.accounts.iter().map(|a| a.name.clone());
-    let modes = Mode::ALL.map(|m| t!(m.key()).into_owned());
-    let header = row([
-        select("account", accounts, account),
-        select("mode", modes, Some(t!(state.mode.key()).into_owned())),
-    ])
-    .spacing(6.0);
+    let who = state.who();
+    let acp = state.is_acp();
+    let mut top = vec![select(
+        "account",
+        state.agents.iter().map(Agent::label),
+        state.agent().map(Agent::label),
+    )];
+    if !acp {
+        let modes = Mode::ALL.map(|m| t!(m.key()).into_owned());
+        top.push(select(
+            "mode",
+            modes,
+            Some(t!(state.mode.key()).into_owned()),
+        ));
+    }
+    let header = row(top).spacing(6.0);
     let warning = match state.mode {
+        _ if acp => agent_settings(state),
         Mode::Bypass => text(t!("ai.bypass_warning")).style(TextStyle::Error),
         _ => space(0.0),
     };
@@ -434,7 +577,7 @@ pub fn panel(state: &State) -> Node {
     ])
     .spacing(4.0);
     let boxes = row([
-        checkbox("follow", t!("ai.follow"), state.follow),
+        checkbox("follow", t!("ai.follow", agent = who), state.follow),
         checkbox("every", t!("ai.every_folder"), state.every_folder),
     ])
     .spacing(12.0);
@@ -453,7 +596,7 @@ pub fn panel(state: &State) -> Node {
         here,
     );
     let waiting = if state.chat.pending() > 0 {
-        text(t!("ai.waiting_for_you")).style(TextStyle::Error)
+        text(t!("ai.waiting_for_you", agent = who)).style(TextStyle::Error)
     } else {
         space(0.0)
     };
@@ -476,6 +619,7 @@ pub fn panel(state: &State) -> Node {
             screen.height = Some(*height);
             Node::Screen(Box::new(screen))
         }
+        None if acp => usage(state),
         None => space(0.0),
     };
     // Always as many children: the field keeps the keyboard.
@@ -495,4 +639,30 @@ pub fn panel(state: &State) -> Node {
         status,
     ])
     .spacing(6.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_that_says_how_far_it_goes_keeps_its_words() {
+        let choice = |kind: &str, name: &str| Choice {
+            id: name.into(),
+            name: name.into(),
+            kind: kind.into(),
+        };
+        let label = |all: &[Choice]| choice_label(&all[0], all);
+        let plain = choice("allow_always", "Always allow");
+        assert_eq!(
+            label(std::slice::from_ref(&plain)),
+            t!("ai.allow_always").into_owned()
+        );
+        let here = choice("allow_always", "Always allow edits here");
+        assert_eq!(
+            label(std::slice::from_ref(&here)),
+            "Always allow edits here"
+        );
+        assert_eq!(label(&[plain, here]), "Always allow", "two: told apart");
+    }
 }

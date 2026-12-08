@@ -9,17 +9,8 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::protocol::ToolUse;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Session {
-    pub id: String,
-    /// The folder it was held in: it is taken up again from there.
-    pub folder: PathBuf,
-    pub title: String,
-    pub modified: SystemTime,
-    pub file: PathBuf,
-}
+use super::protocol::tool;
+use crate::agent::{Session, ToolUse};
 
 /// The conversations looked at, the latest ones.
 const MOST: usize = 300;
@@ -98,7 +89,7 @@ fn read_session(file: &Path, modified: SystemTime) -> Option<Session> {
         folder: folder?,
         title: title.split_whitespace().collect::<Vec<_>>().join(" "),
         modified,
-        file: file.to_path_buf(),
+        file: Some(file.to_path_buf()),
     })
 }
 
@@ -135,16 +126,26 @@ pub enum Past {
     Failed(String),
 }
 
-/// What was said in a conversation, its last `most` pieces.
-pub fn transcript(file: &Path, most: usize) -> Result<Vec<Past>, String> {
+/// What was said in a conversation, its last `most` pieces, and the model
+/// that answered last.
+pub fn transcript(file: &Path, most: usize) -> Result<(Vec<Past>, Option<String>), String> {
     let reader = BufReader::new(File::open(file).map_err(|e| e.to_string())?);
     let mut past = std::collections::VecDeque::new();
+    let mut model = None;
     for line in reader.split(b'\n').map_while(Result::ok) {
         let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         if v["isSidechain"].as_bool() == Some(true) {
             continue;
+        }
+        if v["type"] == "assistant" {
+            let said = v["requestedModel"].as_str();
+            let said = said.or_else(|| v["message"]["model"].as_str());
+            // `<synthetic>`: written by the program, not by a model.
+            if let Some(said) = said.filter(|m| !m.is_empty() && !m.starts_with('<')) {
+                model = Some(said.to_string());
+            }
         }
         let mut found = Vec::new();
         if let Some(text) = prompt(&v) {
@@ -158,11 +159,11 @@ pub fn transcript(file: &Path, most: usize) -> Result<Vec<Past>, String> {
                         found.push(Past::Claude(t.to_string()));
                     }
                 }
-                (Some("assistant"), Some("tool_use")) => found.push(Past::Tool(ToolUse {
-                    id: b["id"].as_str().unwrap_or_default().into(),
-                    name: b["name"].as_str().unwrap_or_default().into(),
-                    input: b["input"].clone(),
-                })),
+                (Some("assistant"), Some("tool_use")) => found.push(Past::Tool(tool(
+                    b["id"].as_str().unwrap_or_default(),
+                    b["name"].as_str().unwrap_or_default(),
+                    &b["input"],
+                ))),
                 (Some("user"), Some("tool_result")) if b["is_error"] == true => {
                     found.push(Past::Failed(
                         b["tool_use_id"].as_str().unwrap_or_default().into(),
@@ -176,7 +177,7 @@ pub fn transcript(file: &Path, most: usize) -> Result<Vec<Past>, String> {
             past.pop_front();
         }
     }
-    Ok(past.into())
+    Ok((past.into(), model))
 }
 
 #[cfg(test)]
@@ -248,19 +249,23 @@ mod tests {
             "s",
             &[
                 user("/a", "first"),
-                json!({"type": "assistant", "message": {"content": [
+                json!({"type": "assistant", "message": {"model": "claude-old", "content": []}}),
+                json!({"type": "assistant", "message": {"model": "claude-last", "content": [
                     {"type": "thinking", "thinking": "x"},
                     {"type": "text", "text": "answer"},
                     {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}}]}}),
                 json!({"type": "user", "message": {"content": [
                     {"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": "no"}]}}),
                 json!({"type": "user", "isSidechain": true, "message": {"content": "aside"}}),
+                json!({"type": "assistant", "isSidechain": true, "message": {"model": "claude-aside"}}),
+                json!({"type": "assistant", "message": {"model": "<synthetic>", "content": []}}),
             ],
         );
-        let past = transcript(&file, 10).unwrap();
+        let (past, model) = transcript(&file, 10).unwrap();
+        assert_eq!(model.as_deref(), Some("claude-last"));
         assert_eq!(past.len(), 4);
         assert_eq!(past[0], Past::User("first".into()));
         assert_eq!(past[3], Past::Failed("t".into()));
-        assert_eq!(transcript(&file, 2).unwrap().len(), 2);
+        assert_eq!(transcript(&file, 2).unwrap().0.len(), 2);
     }
 }
