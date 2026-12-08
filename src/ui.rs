@@ -8,6 +8,7 @@ use ardoise_plugin::ui::*;
 use rust_i18n::t;
 use serde_json::Value;
 
+use crate::acp::agents::AcpAgent;
 use crate::acp::protocol::Login;
 use crate::agent::{Agent, Choice, Kind, Progress, Request, Session, ToolUse};
 use crate::changes;
@@ -928,19 +929,21 @@ fn card_room(state: &State) -> f32 {
     room(state) - 30.0
 }
 
+/// A path as a shell reads it.
+fn quoted(path: &std::path::Path) -> String {
+    let path = path.display().to_string();
+    let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    if path.chars().all(plain) {
+        path
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// How to log in the account shown, in a terminal.
 pub fn login_command(state: &State) -> Option<String> {
     let Some(Agent::Claude(account)) = state.agent() else {
         return None;
-    };
-    let quoted = |path: &std::path::Path| {
-        let path = path.display().to_string();
-        let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
-        if path.chars().all(plain) {
-            path
-        } else {
-            format!("'{}'", path.replace('\'', "'\\''"))
-        }
     };
     let program = account.program.as_deref().map_or("claude".into(), quoted);
     Some(if account.standard {
@@ -967,6 +970,15 @@ fn login_card(state: &State, why: &str, logins: &[Login]) -> Node {
             nodes.push(mono(command));
         }
         None => nodes.push(muted(t!("ai.login_hint", agent = who))),
+    }
+    // Its own command would log in the usual account.
+    if let Some(Agent::Acp(AcpAgent {
+        folder: Some((variable, folder)),
+        ..
+    })) = state.agent()
+    {
+        nodes.push(muted(t!("ai.login_account")));
+        nodes.push(mono(format!("{variable}={}", quoted(folder))));
     }
     for login in logins {
         if !login.description.is_empty() {

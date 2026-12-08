@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::acp::agents::AcpAgent;
-use crate::claude::accounts::Account;
+use crate::claude::accounts::{Account, STANDARD};
 use crate::claude::protocol::Mode;
 use crate::pictures::Picture;
 
@@ -24,16 +24,31 @@ impl Agent {
     pub fn key(&self) -> String {
         match self {
             Agent::Claude(account) => account.name.clone(),
-            Agent::Acp(agent) => format!("acp:{}", agent.name),
+            Agent::Acp(agent) => format!("acp:{}", agent.id),
         }
     }
 
     /// How the list names it. No two are the same.
     pub fn label(&self) -> String {
         match self {
-            Agent::Claude(account) if account.standard => "Claude".into(),
+            Agent::Claude(account) if account.standard && account.name == STANDARD => {
+                "Claude".into()
+            }
             Agent::Claude(account) => format!("Claude · {}", account.name),
             Agent::Acp(agent) => agent.name.clone(),
+        }
+    }
+
+    /// Whether it is started the same way, as the same account.
+    pub fn same(&self, other: &Agent) -> bool {
+        match (self, other) {
+            (Agent::Claude(a), Agent::Claude(b)) => {
+                (&a.dir, a.program(), &a.env) == (&b.dir, b.program(), &b.env)
+            }
+            (Agent::Acp(a), Agent::Acp(b)) => {
+                (&a.id, &a.command, &a.env, &a.folder) == (&b.id, &b.command, &b.env, &b.folder)
+            }
+            _ => false,
         }
     }
 

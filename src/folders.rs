@@ -17,7 +17,7 @@ fn repository(folder: &Path, home: &Path) -> Option<PathBuf> {
 }
 
 /// `~/code` for a folder of the home folder.
-fn short(folder: &Path, home: &Path) -> String {
+pub fn short(folder: &Path, home: &Path) -> String {
     match folder.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),

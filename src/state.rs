@@ -9,7 +9,7 @@ use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::acp::agents::{AcpAgent, Configs};
+use crate::acp::agents::{self, AcpAgent};
 use crate::acp::link::Link;
 use crate::acp::protocol::{Reader, Setting};
 use crate::agent::{Agent, Limits, Model, Session, Slash};
@@ -17,6 +17,7 @@ use crate::changes::{Changes, Snapshot};
 use crate::chat::{Chat, Message};
 use crate::claude::accounts::Account;
 use crate::claude::protocol::Mode;
+use crate::config::{Config, Configs};
 use crate::process::Process;
 
 /// The model Claude Code chooses, as it is asked for.
@@ -41,7 +42,7 @@ pub struct Settings {
     pub picks: Picks,
     /// By agent: the way to log in that worked, asked again when it starts.
     pub logins: BTreeMap<String, String>,
-    /// What the settings page says of each other agent.
+    /// What the settings page says of each AI.
     pub agents: Configs,
     /// The height the user gave the field (none: that of its text).
     pub field_height: Option<f32>,
@@ -233,19 +234,51 @@ impl State {
         self.agent().map(Agent::key).unwrap_or_default()
     }
 
-    /// The agents found now; the one picked stays.
-    pub fn found(&mut self, mut agents: Vec<Agent>) {
+    /// The agents found now; the one picked stays if it is among them, and as
+    /// it was while a conversation is open. Returns whether it is to be started anew.
+    pub fn found(&mut self, mut agents: Vec<Agent>) -> bool {
+        let mut anew = false;
         if let Some(agent) = self.agent() {
             let key = agent.key();
-            self.picked = match agents.iter().position(|a| a.key() == key) {
-                Some(at) => at,
-                None => {
-                    agents.push(agent.clone());
-                    agents.len() - 1
-                }
+            // An account of Claude Code renamed is known by its folder.
+            let dir = |a: &Agent| match a {
+                Agent::Claude(account) => Some(account.dir.clone()),
+                Agent::Acp(_) => None,
             };
+            let renamed = |a: &Agent| dir(a).is_some() && dir(a) == dir(agent);
+            let at = agents.iter().position(renamed);
+            match at.or_else(|| agents.iter().position(|a| a.key() == key)) {
+                Some(at) => {
+                    if !agents[at].same(agent) {
+                        if self.in_conversation() {
+                            agents[at] = agent.clone();
+                        } else {
+                            anew = true;
+                        }
+                    }
+                    self.picked = at;
+                }
+                None if self.in_conversation() || agents.is_empty() => {
+                    agents.push(agent.clone());
+                    self.picked = agents.len() - 1;
+                }
+                // Hidden, or gone: the first one takes its place.
+                None => {
+                    self.picked = 0;
+                    anew = true;
+                }
+            }
         }
         self.agents = agents;
+        anew
+    }
+
+    pub fn in_conversation(&self) -> bool {
+        self.chat.session.is_some()
+            || self.chat.busy
+            || self.loading
+            || self.sending
+            || self.acp.connecting.is_some()
     }
 
     /// What the agent offers to set is known, or known again. What it sets
@@ -491,17 +524,20 @@ impl State {
 
     /// How many settings of the page are changed and not kept.
     pub fn settings_pending(&self) -> usize {
-        let agents: BTreeSet<&String> = self
+        let ais: BTreeSet<&String> = self
             .configs
             .keys()
             .chain(self.draft_configs.keys())
             .collect();
-        let configs = agents.into_iter().map(|name| {
-            let kept = self.configs.get(name).cloned().unwrap_or_default();
-            let draft = self.draft_configs.get(name).cloned().unwrap_or_default();
-            usize::from(kept.off != draft.off)
-                + usize::from(kept.program != draft.program.trim())
-                + usize::from(kept.args != draft.args.trim())
+        let nothing = Config::default();
+        let configs = ais.into_iter().map(|ai| {
+            match (self.configs.get(ai), self.draft_configs.get(ai)) {
+                // One added, or removed: not each of its fields.
+                (None, Some(_)) | (Some(_), None) if agents::is_own(ai) => 1,
+                (kept, draft) => kept
+                    .unwrap_or(&nothing)
+                    .differences(draft.unwrap_or(&nothing)),
+            }
         });
         let models = self.draft_models.iter().filter(|(agent, model)| {
             self.model_of(agent)
@@ -516,11 +552,8 @@ impl State {
     pub fn settings_keep(&mut self) {
         self.model = self.draft_model.trim().to_string();
         self.extra_args = self.draft_extra_args.trim().to_string();
-        self.configs = self.draft_configs.clone();
-        for config in self.configs.values_mut() {
-            config.program = config.program.trim().to_string();
-            config.args = config.args.trim().to_string();
-        }
+        let drafts = self.draft_configs.iter();
+        self.configs = drafts.map(|(ai, c)| (ai.clone(), c.trimmed())).collect();
         self.configs.retain(|_, c| *c != Default::default());
         for (agent, model) in std::mem::take(&mut self.draft_models) {
             let Some(id) = self.model_of(&agent).map(|(s, _)| s.id.clone()) else {
@@ -533,7 +566,29 @@ impl State {
                 picks.insert(id, model);
             }
         }
+        self.forget_removed();
         self.save();
+    }
+
+    /// Nothing is kept of an account removed: another may take its place.
+    fn forget_removed(&mut self) {
+        let configs = &self.configs;
+        let there = |key: &String| {
+            let Some(id) = key.strip_prefix("acp:") else {
+                return true;
+            };
+            let (ai, account) = id.split_once('/').unwrap_or((id, ""));
+            let config = configs.get(ai);
+            (config.is_some() || !agents::is_own(ai))
+                && (account.is_empty()
+                    || config.is_some_and(|c| c.accounts.iter().any(|a| a.id == account)))
+        };
+        self.picks.retain(|key, _| there(key));
+        self.logins.retain(|key, _| there(key));
+        self.offered.retain(|key, _| there(key));
+        if let Ok(json) = serde_json::to_string(&self.offered) {
+            let _ = std::fs::write(self.data_dir.join("offered.json"), json);
+        }
     }
 
     pub fn settings_cancel(&mut self) {
@@ -546,7 +601,18 @@ impl State {
     pub fn settings_reset(&mut self) {
         self.draft_model.clear();
         self.draft_extra_args.clear();
-        self.draft_configs.clear();
+        // What the user added is not a setting: it is removed by hand.
+        for (ai, config) in &mut self.draft_configs {
+            if !agents::is_own(ai) {
+                let mut accounts = std::mem::take(&mut config.accounts);
+                accounts.retain(|a| a.is_added());
+                *config = Config {
+                    accounts,
+                    ..Config::default()
+                };
+            }
+        }
+        self.draft_configs.retain(|_, c| *c != Config::default());
         let agents = self.offered.keys().filter_map(|k| k.strip_prefix("acp:"));
         self.draft_models = agents.map(|a| (a.to_string(), String::new())).collect();
     }
@@ -555,7 +621,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::agents::AcpAgent;
+    use crate::config::Profile;
 
     #[test]
     fn the_model_shown_is_the_one_that_answers() {
@@ -642,10 +708,10 @@ mod tests {
     fn what_is_picked_for_an_agent_is_kept_but_how_it_asks() {
         let agent = |name: &str| {
             Agent::Acp(AcpAgent {
+                id: name.into(),
                 name: name.into(),
                 command: vec!["x".into()],
-                env: BTreeMap::new(),
-                own: false,
+                ..AcpAgent::default()
             })
         };
         let setting = |id: &str, current: &str| Setting {
@@ -677,11 +743,81 @@ mod tests {
         state.no_session();
         assert_eq!(state.acp.settings[0].current, "m2");
         assert_eq!(state.acp.settings[1].current, "ask");
-        // Another is found before it: the one picked stays; so it does when
-        // it is no longer found.
+        // Another is found before it: the one picked stays; so it does in a
+        // conversation when it is no longer found.
         state.found(vec![agent("0"), agent("A"), agent("B")]);
         assert_eq!(state.who(), "B");
-        state.found(vec![agent("0")]);
+        state.chat.session = Some("s".into());
+        assert!(!state.found(vec![agent("0")]));
         assert_eq!((state.who().as_str(), state.agents.len()), ("B", 2));
+        state.chat.session = None;
+        assert!(state.found(vec![agent("0")]));
+        assert_eq!((state.who().as_str(), state.agents.len()), ("0", 1));
+    }
+
+    #[test]
+    fn what_was_added_stays_when_the_settings_are_reset_and_goes_when_removed() {
+        let data = tempfile::tempdir().unwrap();
+        let account = |id: &str| Profile {
+            id: id.into(),
+            dir: "/x".into(),
+            ..Profile::default()
+        };
+        let codex = Config {
+            args: "--x".into(),
+            accounts: vec![account(""), account("a1")],
+            ..Config::default()
+        };
+        let own = Config {
+            name: "Mine".into(),
+            args: "acp".into(),
+            ..Config::default()
+        };
+        let mut state = State {
+            data_dir: data.path().into(),
+            draft_configs: Configs::from([("Codex".into(), codex), ("own-1".into(), own)]),
+            ..State::default()
+        };
+        // Its arguments and two accounts; one AI.
+        assert_eq!(state.settings_pending(), 4);
+        for key in ["acp:Codex", "acp:Codex/a1", "acp:own-1", "acp:own-2"] {
+            state.picks.insert(key.into(), BTreeMap::new());
+        }
+        state.settings_keep();
+        assert_eq!(state.picks.len(), 3, "{:?}", state.picks);
+        state.settings_reset();
+        state.settings_keep();
+        assert_eq!(state.configs["Codex"].accounts, [account("a1")]);
+        assert_eq!(state.configs["Codex"].args, "");
+        assert_eq!(state.configs["own-1"].args, "acp");
+        state.draft_configs.clear();
+        assert_eq!(state.settings_pending(), 2);
+        state.settings_keep();
+        assert_eq!(state.picks.keys().collect::<Vec<_>>(), ["acp:Codex"]);
+    }
+
+    #[test]
+    fn an_account_changed_is_started_anew_but_not_in_a_conversation() {
+        let account = |name: &str, dir: &str| {
+            Agent::Claude(Account {
+                name: name.into(),
+                dir: dir.into(),
+                ..Account::default()
+            })
+        };
+        let mut state = State {
+            agents: vec![account("a", "/a"), account("b", "/b")],
+            picked: 1,
+            ..State::default()
+        };
+        // Renamed: the same one.
+        assert!(!state.found(vec![account("a", "/a"), account("c", "/b")]));
+        assert_eq!(state.key(), "c");
+        state.chat.session = Some("s".into());
+        assert!(!state.found(vec![account("c", "/else")]));
+        assert_eq!(state.account().unwrap().dir, Path::new("/b"));
+        state.chat.session = None;
+        assert!(state.found(vec![account("c", "/else")]));
+        assert_eq!(state.account().unwrap().dir, Path::new("/else"));
     }
 }

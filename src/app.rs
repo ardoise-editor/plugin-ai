@@ -22,6 +22,7 @@ use crate::chat::{Chat, Effect, Entry, Message};
 use crate::claude::process::{self, Said};
 use crate::claude::protocol::{self, Mode};
 use crate::claude::{accounts, history};
+use crate::config::{Config, CLAUDE};
 use crate::process::Process;
 use crate::state::{Running, State, DEFAULT};
 use crate::{complete, mention, pictures, statusline, ui};
@@ -99,27 +100,37 @@ impl Ctx {
 
     /// Looks for the accounts and the agents of this machine.
     pub fn find_agents(&self) {
-        let (home, data, configs) = {
+        let (home, configs) = {
             let state = self.lock();
-            (
-                state.home.clone(),
-                state.data_dir.clone(),
-                state.configs.clone(),
-            )
+            (state.home.clone(), state.configs.clone())
         };
-        let read = |name: &str| std::fs::read_to_string(data.join(name)).ok();
-        let claude = accounts::detect(&home, read("accounts.json").as_deref());
-        let extra = read("agents.json");
-        let others = agents::detect(&program_folders(&home), extra.as_deref(), &configs);
-        let offered = others
-            .iter()
-            .filter(|a| !configs.get(&a.name).is_some_and(|c| c.off))
-            .cloned();
+        let nothing = Config::default();
+        let claude = configs.get(CLAUDE).unwrap_or(&nothing);
+        let claude = accounts::detect(&home, claude);
+        let others = agents::detect(&program_folders(&home), &home, &configs);
+        let offered = others.iter().filter(|a| !a.off).cloned();
         let found = claude.into_iter().map(Agent::Claude);
-        let found = found.chain(offered.map(Agent::Acp)).collect();
-        let mut state = self.lock();
-        state.installed = others;
-        state.found(found);
+        let mut found: Vec<Agent> = found.chain(offered.map(Agent::Acp)).collect();
+        if found.is_empty() {
+            // All are turned off: the chat is with someone.
+            let usual = accounts::detect(&home, &nothing);
+            found.extend(usual.into_iter().take(1).map(Agent::Claude));
+        }
+        let anew = {
+            let mut state = self.lock();
+            state.installed = others;
+            state.found(found)
+        };
+        if anew {
+            self.end_acp();
+            {
+                let mut state = self.lock();
+                state.sessions.clear();
+                state.no_session();
+            }
+            self.reload_sessions();
+            self.refresh_status();
+        }
     }
 
     /// What was changed in the settings page is kept, and the chat follows.
@@ -129,6 +140,8 @@ impl Ctx {
         self.find_agents();
         {
             let mut state = self.lock();
+            // The account picked may have another name.
+            state.save();
             let none = state.chat.session.is_none() && state.acp.connecting.is_none();
             if none && state.is_acp() && !state.chat.busy && !state.loading {
                 state.no_session();
@@ -396,6 +409,8 @@ impl Ctx {
             return;
         }
         self.reset();
+        // Its account may have been changed meanwhile.
+        self.find_agents();
         self.draw();
         self.reload_sessions();
         self.refresh_status();

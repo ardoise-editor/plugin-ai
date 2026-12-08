@@ -30,11 +30,9 @@ Driven this way, Claude Code does not ask whether you trust a folder, yet applie
 
 ## Accounts
 
-Each `~/.claude-<name>` folder (and `~/.claude`) is an account, picked in the panel: the plugin sets `CLAUDE_CONFIG_DIR`, as shell functions like `claude-perso` do. Others, or another program, go in `accounts.json` of the plugin's data folder:
+Each `~/.claude-<name>` folder (and `~/.claude`) is an account, picked in the panel: the plugin sets `CLAUDE_CONFIG_DIR`, as shell functions like `claude-perso` do.
 
-```json
-[{"name": "work", "dir": "/home/me/work-claude", "program": "/opt/claude/claude"}]
-```
+**Preferences › Plugins › AI** lists them: each can have another name or be hidden from the chat, and **Add an account** takes a folder that is elsewhere. One that does not exist yet is made when you log in. (The `accounts.json` of earlier versions is taken in, then renamed `accounts.json.old`.)
 
 ## Other agents
 
@@ -42,17 +40,12 @@ The list of accounts also offers the agents that speak the [Agent Client Protoco
 
 OpenCode (`opencode`), Codex (`codex-acp`), Gemini (`gemini`), GitHub Copilot (`copilot`), Mistral Vibe (`vibe-acp`), Cursor (`cursor-agent`), Qwen Code (`qwen`), Kimi Code (`kimi`), Grok (`grok`) and goose (`goose`).
 
-**Preferences › Plugins › AI** lists them with Claude Code. For each: whether it is installed (else the command that installs it, to copy), whether the chat offers it, its program, more arguments, and the model of new conversations.
+**Preferences › Plugins › AI** lists them with Claude Code. For each: whether it is installed (else the command that installs it, to copy), whether the chat offers it, its program, more arguments, environment variables, its accounts and the model of their new conversations. **Add an AI** takes any other program that speaks the protocol.
 
-Others go in `agents.json` of the plugin's data folder (a name of the table replaces it):
-
-```json
-[{"name": "Mine", "command": ["/opt/mine/agent", "acp"], "env": {"MINE_KEY_FILE": "/home/me/key"}}]
-```
-
+- **Accounts**: the usual one is that of its command in a terminal. Another has a folder of its own, given by the variable of the AI: `CODEX_HOME`, `GEMINI_CLI_HOME`, `COPILOT_HOME`, `VIBE_HOME`, `QWEN_HOME`, `KIMI_CODE_HOME`, `GROK_HOME`, and `XDG_DATA_HOME` for OpenCode (what it runs sees it too). Cursor, goose and the AIs you add have none that moves their login: their accounts are told by variables you type, such as a key, kept as typed in the plugin's `settings.json`.
 - **Models**: those the agent offers are listed in the panel once a conversation is open (**Show its models** opens one). The one picked is kept for the next conversations; the mode is not.
 - **Login**: each agent keeps its own. When it asks for it, the chat offers its ways to log in; some only work with its command in a terminal.
-- **Permissions**: what the agent asks waits in the chat, with the answers it offers. **It decides what it asks**: the protocol doesn't oblige it to. OpenCode asks nothing by default, so the plugin sets `OPENCODE_CONFIG_CONTENT` for it to ask before edits and commands, unless you set that variable; an `OpenCode` of your own in `agents.json` is started as you write it. A refusal can't say why.
+- **Permissions**: what the agent asks waits in the chat, with the answers it offers. **It decides what it asks**: the protocol doesn't oblige it to. OpenCode asks nothing by default, so the plugin sets `OPENCODE_CONFIG_CONTENT` for it to ask before edits and commands, unless you set that variable; an AI you add is started as you write it. A refusal can't say why.
 - **Stop** asks the agent to stop; pressed again, it ends it. The next message takes the conversation up again.
 - **Conversations** are listed and read back when the agent can.
 - **Pictures, commands, plan and thinking** are those the agent gives. One that does not see pictures is told where the file is.

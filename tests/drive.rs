@@ -877,8 +877,8 @@ fn a_conversation_with_another_agent() {
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(project.join("notes.txt"), "first\nbefore\n").unwrap();
     std::fs::write(
-        data.join("agents.json"),
-        json!([{"name": "Tester", "command": [agent]}]).to_string(),
+        data.join("settings.json"),
+        json!({"agents": {"own-1": {"name": "Tester", "program": agent}}}).to_string(),
     )
     .unwrap();
     let log = root.join("fake");
@@ -1079,7 +1079,7 @@ fn the_settings_of_an_agent_reach_the_chat() {
 
     // Its program is picked: it waits for Apply, then the chat offers it.
     editor.picked = json!(agent);
-    on_page(&mut editor, "browse|Codex", Value::Null);
+    on_page(&mut editor, "browse|program|Codex", Value::Null);
     editor.hears("settings/pending", "\"count\":1");
     assert!(!data.join("settings.json").exists());
     editor.notify("settings/apply", json!({"panel": "settings"}));
@@ -1109,4 +1109,131 @@ fn the_settings_of_an_agent_reach_the_chat() {
     editor.hears("settings/pending", "\"count\":0");
     chat(&mut editor);
     assert!(!editor.panel.contains("\"Codex\""), "{}", editor.panel);
+}
+
+#[test]
+fn accounts_and_agents_are_added_in_the_settings() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let [home, data, client] = ["home", "data", "client"].map(|n| root.join(n));
+    for dir in [&home, &data, &client, &home.join(".claude-team/projects")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let program = |name: &str, code: &str| {
+        let file = root.join(name);
+        std::fs::write(&file, code).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    };
+    // Says which folder and variable it is given, then is the agent.
+    let told = root.join("told");
+    let agent = program("agent", AGENT);
+    let says = program(
+        "says",
+        &format!(
+            "#!/bin/sh\necho \"$CODEX_HOME $MINE\" >> '{}'\nexec '{}' \"$@\"\n",
+            told.display(),
+            agent.display()
+        ),
+    );
+    let claude = program(
+        "claude",
+        &format!(
+            "#!/bin/sh\necho \"claude $CLAUDE_CONFIG_DIR\" >> '{}'\n",
+            told.display()
+        ),
+    );
+    let on_page = |e: &mut Editor, action: &str, value: Value| {
+        e.notify(
+            "ui/event",
+            json!({"panel": "settings", "action": action, "value": value}),
+        );
+    };
+    let page = |e: &mut Editor, ai: &str| {
+        e.notify("panel/opened", json!({"panel": "settings"}));
+        on_page(e, "ai", json!(ai));
+        e.until("the page", |e| {
+            e.panel.contains(&format!("account.add|{ai}"))
+        });
+    };
+    let apply = |e: &mut Editor| {
+        e.notify("settings/apply", json!({"panel": "settings"}));
+        e.hears("settings/pending", "\"count\":0");
+        e.notify("panel/opened", json!({"panel": "chat"}));
+        e.until("the chat", |e| e.panel.contains("\"id\":\"account\""));
+    };
+
+    let log = root.join("fake");
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("settings/mode", json!({"draft": true}));
+
+    editor.yes = true;
+
+    // Claude: the one found gets another name, one elsewhere is added.
+    page(&mut editor, "Claude");
+    let team = home.join(".claude-team").display().to_string();
+    assert!(editor.panel.contains(&team), "{}", editor.panel);
+    on_page(
+        &mut editor,
+        &format!("account.name|Claude|{team}"),
+        json!("work"),
+    );
+    on_page(&mut editor, "program|Claude", json!(claude));
+    on_page(&mut editor, "account.add|Claude", Value::Null);
+    editor.shows("account.drop|Claude|a1");
+    editor.picked = json!(client);
+    on_page(&mut editor, "browse|dir|Claude|a1", Value::Null);
+    editor.shows(&client.display().to_string());
+    assert!(!data.join("settings.json").exists(), "not before Apply");
+    apply(&mut editor);
+    assert!(editor.panel.contains("Claude · work"), "{}", editor.panel);
+    assert!(!editor.panel.contains("Claude · team"), "{}", editor.panel);
+    editor.press("account", json!("Claude · client"));
+    editor.until("the account", |_| {
+        read(data.join("settings.json")).contains("\"account\": \"client\"")
+    });
+    editor.press("send", json!("hello"));
+    editor.until("it to be started", |_| {
+        told.exists() && read(told.clone()).contains(&format!("claude {}", client.display()))
+    });
+
+    // Another account of an AI, and an AI the plugin does not know.
+    page(&mut editor, "Codex");
+    on_page(&mut editor, "program|Codex", json!(says));
+    on_page(&mut editor, "account.add|Codex", Value::Null);
+    on_page(&mut editor, "account.name|Codex|a1", json!("pro"));
+    on_page(&mut editor, "dir|Codex|a1", json!("~/codex-pro"));
+    on_page(&mut editor, "own.add", Value::Null);
+    editor.shows("own.drop|own-1");
+    on_page(&mut editor, "name|own-1", json!("Mine"));
+    on_page(&mut editor, "program|own-1", json!(says));
+    on_page(&mut editor, "env|own-1", json!("MINE=yes"));
+    apply(&mut editor);
+    editor.press("account", json!("Codex · pro"));
+    editor.shows("What should Codex · pro do?");
+    let folder = home.join("codex-pro");
+    editor.until("its folder", |_| {
+        read(told.clone()).contains(&format!("{} \n", folder.display()))
+    });
+    editor.press("account", json!("Mine"));
+    editor.shows("What should Mine do?");
+    editor.until("its variable", |_| read(told.clone()).contains(" yes\n"));
+
+    // Found again at the next start; removed, they are no longer offered.
+    drop(editor);
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("settings/mode", json!({"draft": true}));
+    editor.notify("panel/opened", json!({"panel": "chat"}));
+    editor.shows("What should Mine do?");
+    editor.press("account", json!("Claude · work"));
+    editor.shows("What should Claude do?");
+    page(&mut editor, "Codex");
+    on_page(&mut editor, "account.drop|Codex|a1", Value::Null);
+    on_page(&mut editor, "own.drop|own-1", Value::Null);
+    on_page(&mut editor, "account.on|Claude|a1", json!(false));
+    apply(&mut editor);
+    for gone in ["Codex · pro", "\"Mine\"", "Claude · client"] {
+        assert!(!editor.panel.contains(gone), "{gone}: {}", editor.panel);
+    }
+    assert!(folder.is_dir(), "its folder stays");
 }

@@ -3,23 +3,26 @@
 //! `claude-team` set it. The plugin never reads what is in them to log in:
 //! `claude` does.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+use crate::config::{self, Config, Profile};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Account {
     pub name: String,
     /// Its configuration folder.
     pub dir: PathBuf,
     /// `~/.claude`, which `claude` uses by itself: no variable is set, as
     /// setting it would move where it keeps its state.
-    #[serde(default)]
     pub standard: bool,
     /// Another program than the `claude` found.
-    #[serde(default)]
     pub program: Option<PathBuf>,
+    /// More variables for it.
+    pub env: BTreeMap<String, String>,
 }
 
 pub fn home() -> PathBuf {
@@ -28,9 +31,15 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// `~/.claude` and each `~/.claude-<name>` that is a configuration folder;
-/// then those of `accounts.json` (a name already there is replaced).
-pub fn detect(home: &Path, extra: Option<&str>) -> Vec<Account> {
+/// `~/.claude` and each `~/.claude-<name>` that is a configuration folder,
+/// unless it was added by hand.
+pub fn found(home: &Path, config: &Config) -> Vec<Profile> {
+    let added: Vec<PathBuf> = config
+        .accounts
+        .iter()
+        .filter(|a| a.is_added())
+        .filter_map(|a| config::path(home, &a.dir))
+        .collect();
     let is_config = |dir: &Path| {
         [
             "projects",
@@ -41,45 +50,93 @@ pub fn detect(home: &Path, extra: Option<&str>) -> Vec<Account> {
         .iter()
         .any(|f| dir.join(f).exists())
     };
-    let mut accounts: Vec<Account> = std::fs::read_dir(home)
+    let mut found: Vec<Profile> = std::fs::read_dir(home)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let file = entry.file_name().into_string().ok()?;
             let dir = entry.path();
-            let (name, standard) = match file.strip_prefix(".claude-") {
-                Some(name) => (name.to_string(), false),
-                None if file == ".claude" => ("claude".to_string(), true),
+            let name = match file.strip_prefix(".claude-") {
+                Some(name) => name,
+                None if file == ".claude" => STANDARD,
                 None => return None,
             };
-            (dir.is_dir() && is_config(&dir)).then_some(Account {
-                name,
-                dir,
-                standard,
-                program: None,
-            })
+            (dir.is_dir() && is_config(&dir) && !added.contains(&dir)).then(|| profile(name, &dir))
         })
         .collect();
-    accounts.sort_by(|a, b| (!a.standard, &a.name).cmp(&(!b.standard, &b.name)));
-    let extra: Vec<Account> = extra
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default();
-    for account in extra {
-        match accounts.iter_mut().find(|a| a.name == account.name) {
-            Some(old) => *old = account,
-            None => accounts.push(account),
-        }
+    let standard = home.join(".claude").display().to_string();
+    found.sort_by(|a, b| (a.dir != standard, &a.name).cmp(&(b.dir != standard, &b.name)));
+    if found.is_empty() && added.is_empty() {
+        found.push(profile(STANDARD, &home.join(".claude")));
     }
-    if accounts.is_empty() {
+    found
+}
+
+/// How the account of `~/.claude` is named.
+pub const STANDARD: &str = "claude";
+
+fn profile(name: &str, dir: &Path) -> Profile {
+    let dir = dir.display().to_string();
+    Profile {
+        id: dir.clone(),
+        name: name.to_string(),
+        dir,
+        ..Profile::default()
+    }
+}
+
+/// The accounts the chat offers.
+pub fn detect(home: &Path, config: &Config) -> Vec<Account> {
+    let mut accounts: Vec<Account> = Vec::new();
+    let mut names = Vec::new();
+    for profile in config.profiles(found(home, config)) {
+        let Some(dir) = config::path(home, &profile.dir).filter(|_| !profile.off) else {
+            continue;
+        };
+        let name = match profile.shown_name() {
+            name if name.is_empty() => STANDARD.to_string(),
+            name => name,
+        };
+        let name = config::unique(name, &names);
+        names.push(name.clone());
+        let mut env = config::variables(&config.env).unwrap_or_default();
+        env.extend(config::variables(&profile.env).unwrap_or_default());
         accounts.push(Account {
-            name: "claude".into(),
-            dir: home.join(".claude"),
-            standard: true,
-            program: None,
+            name,
+            standard: dir == home.join(".claude"),
+            dir,
+            program: [&profile.program, &config.program]
+                .into_iter()
+                .find_map(|p| config::path(home, p)),
+            env,
         });
     }
     accounts
+}
+
+/// The accounts of `accounts.json`, where they were before the settings page
+/// had them. A name already there was replaced.
+pub fn older(home: &Path, json: &str) -> Vec<Profile> {
+    #[derive(Deserialize)]
+    struct Older {
+        name: String,
+        dir: PathBuf,
+        program: Option<PathBuf>,
+    }
+    let older: Vec<Older> = serde_json::from_str(json).unwrap_or_default();
+    let found = found(home, &Config::default());
+    let mut profiles = Vec::new();
+    for (n, account) in older.into_iter().enumerate() {
+        let same = found.iter().find(|f| f.name == account.name);
+        let program = account.program.unwrap_or_default();
+        profiles.push(Profile {
+            id: same.map_or(format!("a{}", n + 1), |f| f.id.clone()),
+            program: program.display().to_string(),
+            ..profile(&account.name, &account.dir)
+        });
+    }
+    profiles
 }
 
 /// The `claude` to run: an editor started from the desktop may not have the
@@ -131,6 +188,7 @@ impl Account {
                 }
             }
         }
+        command.envs(&self.env);
         if self.standard {
             command.env_remove("CLAUDE_CONFIG_DIR");
         } else {
@@ -176,16 +234,44 @@ mod tests {
             std::fs::create_dir(home.path().join(dir).join("projects")).unwrap();
         }
         std::fs::write(home.path().join(".claude-statusline.sh"), "").unwrap();
-        let names: Vec<String> = detect(home.path(), None)
-            .into_iter()
-            .map(|a| a.name)
-            .collect();
-        assert_eq!(names, ["claude", "perso", "team"]);
-        let extra =
-            r#"[{"name":"team","dir":"/elsewhere"},{"name":"work","dir":"/w","program":"/bin/c"}]"#;
-        let accounts = detect(home.path(), Some(extra));
+        let names = |config: &Config| -> Vec<String> {
+            let accounts = detect(home.path(), config);
+            accounts.into_iter().map(|a| a.name).collect()
+        };
+        assert_eq!(names(&Config::default()), ["claude", "perso", "team"]);
+        // As `accounts.json` said it.
+        let older = older(
+            home.path(),
+            r#"[{"name":"team","dir":"/elsewhere"},{"name":"work","dir":"/w","program":"/bin/c"}]"#,
+        );
+        let mut config = Config {
+            accounts: older,
+            env: "A=1".into(),
+            ..Config::default()
+        };
+        let accounts = detect(home.path(), &config);
+        assert_eq!(accounts.len(), 4);
+        assert!(accounts[0].standard && !accounts[1].standard);
         assert_eq!(accounts[2].dir, Path::new("/elsewhere"));
         assert_eq!(accounts[3].program(), Path::new("/bin/c"));
+        assert_eq!(accounts[3].env["A"], "1");
+        // One hidden, one renamed as another, one added without a name, one
+        // whose folder is not a whole path.
+        let id = |name: &str| home.path().join(name).display().to_string();
+        let found = found(home.path(), &Config::default());
+        config.accounts.clear();
+        config.change(&found, &id(".claude"), |p| p.off = true);
+        config.change(&found, &id(".claude-team"), |p| p.name = "perso".into());
+        for (id, dir) in [("a1", "~/else/client"), ("a2", "client")] {
+            config.accounts.push(Profile {
+                id: id.into(),
+                dir: dir.into(),
+                ..Profile::default()
+            });
+        }
+        assert_eq!(names(&config), ["perso", "perso 2", "client"]);
+        let client = &detect(home.path(), &config)[2];
+        assert_eq!(client.dir, home.path().join("else/client"));
         let line = accounts[1].status_line(home.path()).unwrap();
         assert!(line.contains(".claude-statusline.sh"), "{line}");
         std::fs::write(
@@ -194,7 +280,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(accounts[1].status_line(home.path()).unwrap(), "mine");
-        assert_eq!(detect(Path::new("/nowhere"), None)[0].name, "claude");
+        let none = detect(Path::new("/nowhere"), &Config::default());
+        assert_eq!(none[0].name, "claude");
     }
 
     #[test]
@@ -203,7 +290,7 @@ mod tests {
             name: "a".into(),
             dir: "/c".into(),
             standard,
-            program: None,
+            ..Account::default()
         };
         let set = |a: Account| {
             let mut command = Command::new("x");
