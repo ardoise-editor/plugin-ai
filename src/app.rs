@@ -7,10 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use ardoise_plugin::protocol::UiEvent;
-use ardoise_plugin::ui::ScreenInput;
+use ardoise_plugin::protocol::{Completions, UiEvent};
+use ardoise_plugin::ui::{Attached, ScreenInput};
 use ardoise_plugin::Host;
 use rust_i18n::t;
 use serde_json::{json, Value};
@@ -18,13 +18,14 @@ use serde_json::{json, Value};
 use crate::acp::agents;
 use crate::agent::{Agent, Event, Kind, Session, ToolUse};
 use crate::changes::{self, Before, Change};
-use crate::chat::{Chat, Effect, Entry};
+use crate::chat::{Chat, Effect, Entry, Message};
 use crate::claude::process::{self, Said};
 use crate::claude::protocol::{self, Mode};
 use crate::claude::{accounts, history};
+use crate::config::{Config, CLAUDE};
 use crate::process::Process;
-use crate::state::{Running, State};
-use crate::{statusline, ui};
+use crate::state::{Running, State, DEFAULT};
+use crate::{complete, mention, pictures, statusline, ui};
 
 mod acp;
 
@@ -33,6 +34,13 @@ pub const PANEL: &str = "chat";
 const FRAME: Duration = Duration::from_millis(100);
 /// The pieces of a past conversation read back.
 const PAST: usize = 300;
+/// How long the files of a folder are offered before they are listed again.
+const LISTED: Duration = Duration::from_secs(10);
+/// The longest `claude` takes to say what it offers.
+const OFFERS: Duration = Duration::from_secs(30);
+
+/// The files of a folder, and when they were listed.
+type Listed = Option<(PathBuf, Instant, Vec<String>)>;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -46,6 +54,7 @@ pub struct Ctx {
     /// whoever asks.
     connecting: Arc<Mutex<()>>,
     opening: Arc<Mutex<()>>,
+    files: Arc<Mutex<Listed>>,
 }
 
 impl Ctx {
@@ -57,6 +66,7 @@ impl Ctx {
             statuses: Arc::default(),
             connecting: Arc::default(),
             opening: Arc::default(),
+            files: Arc::default(),
         }
     }
 
@@ -90,27 +100,37 @@ impl Ctx {
 
     /// Looks for the accounts and the agents of this machine.
     pub fn find_agents(&self) {
-        let (home, data, configs) = {
+        let (home, configs) = {
             let state = self.lock();
-            (
-                state.home.clone(),
-                state.data_dir.clone(),
-                state.configs.clone(),
-            )
+            (state.home.clone(), state.configs.clone())
         };
-        let read = |name: &str| std::fs::read_to_string(data.join(name)).ok();
-        let claude = accounts::detect(&home, read("accounts.json").as_deref());
-        let extra = read("agents.json");
-        let others = agents::detect(&program_folders(&home), extra.as_deref(), &configs);
-        let offered = others
-            .iter()
-            .filter(|a| !configs.get(&a.name).is_some_and(|c| c.off))
-            .cloned();
+        let nothing = Config::default();
+        let claude = configs.get(CLAUDE).unwrap_or(&nothing);
+        let claude = accounts::detect(&home, claude);
+        let others = agents::detect(&program_folders(&home), &home, &configs);
+        let offered = others.iter().filter(|a| !a.off).cloned();
         let found = claude.into_iter().map(Agent::Claude);
-        let found = found.chain(offered.map(Agent::Acp)).collect();
-        let mut state = self.lock();
-        state.installed = others;
-        state.found(found);
+        let mut found: Vec<Agent> = found.chain(offered.map(Agent::Acp)).collect();
+        if found.is_empty() {
+            // All are turned off: the chat is with someone.
+            let usual = accounts::detect(&home, &nothing);
+            found.extend(usual.into_iter().take(1).map(Agent::Claude));
+        }
+        let anew = {
+            let mut state = self.lock();
+            state.installed = others;
+            state.found(found)
+        };
+        if anew {
+            self.end_acp();
+            {
+                let mut state = self.lock();
+                state.sessions.clear();
+                state.no_session();
+            }
+            self.reload_sessions();
+            self.refresh_status();
+        }
     }
 
     /// What was changed in the settings page is kept, and the chat follows.
@@ -120,6 +140,8 @@ impl Ctx {
         self.find_agents();
         {
             let mut state = self.lock();
+            // The account picked may have another name.
+            state.save();
             let none = state.chat.session.is_none() && state.acp.connecting.is_none();
             if none && state.is_acp() && !state.chat.busy && !state.loading {
                 state.no_session();
@@ -134,6 +156,7 @@ impl Ctx {
             self.reload_acp_sessions();
             return;
         }
+        self.ask_offers();
         let wanted = {
             let state = self.lock();
             state.account().map(|a| {
@@ -159,6 +182,106 @@ impl Ctx {
             }
             ctx.draw();
         });
+    }
+
+    /// Asks `claude` which models and commands it has in the folder, in the
+    /// background, once, and only where it is trusted. Nothing is said to it:
+    /// it keeps no conversation and nothing is spent.
+    fn ask_offers(&self) {
+        let (account, folder, extra) = {
+            let mut state = self.lock();
+            let place = state
+                .account()
+                .cloned()
+                .zip(state.folder().map(Path::to_path_buf));
+            let Some((account, folder)) = place else {
+                return;
+            };
+            let here = (account.name.clone(), folder.clone());
+            if !state.trusted.contains(&folder)
+                || state.running.is_some()
+                || state.commands.contains_key(&here)
+                || !state.asked_offers.insert(here)
+            {
+                return;
+            }
+            (account, folder, state.extra_args.clone())
+        };
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let thinks = !ctx.lock().old_claude;
+                let arguments = protocol::arguments(Mode::Ask, None, "", thinks, &extra);
+                let (tell, told) = std::sync::mpsc::channel();
+                let heard = move |said| {
+                    let _ = tell.send(said);
+                };
+                let Ok(claude) = process::start(&account, &folder, &arguments, heard) else {
+                    return;
+                };
+                let ask = protocol::control("init", json!({"subtype": "initialize"}));
+                let _ = claude.send(&ask);
+                let end = Instant::now() + OFFERS;
+                let (models, commands) = loop {
+                    let left = end.saturating_duration_since(Instant::now());
+                    match told.recv_timeout(left) {
+                        Ok(Said::Event(Event::Offers { models, commands })) => {
+                            break (models, commands)
+                        }
+                        Ok(Said::Event(_)) => {}
+                        Ok(Said::Ended(errors))
+                            if thinks && errors.contains(protocol::THINKING) =>
+                        {
+                            ctx.lock().old_claude = true;
+                            break (None, None);
+                        }
+                        Ok(Said::Ended(_)) | Err(_) => return,
+                    }
+                };
+                drop(claude);
+                if models.is_none() && commands.is_none() {
+                    continue;
+                }
+                {
+                    let mut state = ctx.lock();
+                    let same = state.account().is_some_and(|a| a.name == account.name)
+                        && state.folder() == Some(folder.as_path());
+                    if !same {
+                        // To be asked again when it is gone back to.
+                        state.asked_offers.remove(&(account.name, folder));
+                        return;
+                    }
+                    state.offers(models, commands);
+                }
+                ctx.draw();
+                return;
+            }
+        });
+    }
+
+    /// What may come at the cursor of the field.
+    pub fn complete(&self, text: &str, offset: usize) -> Completions {
+        match complete::wanted(text, offset) {
+            None => Completions::default(),
+            Some((from, complete::Wanted::Command(name))) => {
+                complete::commands(from, &name, self.lock().slash_commands())
+            }
+            Some((from, complete::Wanted::File(name))) => {
+                let folder = self.lock().folder().map(Path::to_path_buf);
+                let Some(folder) = folder else {
+                    return Completions::default();
+                };
+                let mut listed = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                let fresh =
+                    |(of, at, _): &(PathBuf, Instant, _)| *of == folder && at.elapsed() < LISTED;
+                if !listed.as_ref().is_some_and(fresh) {
+                    let files = complete::look(&folder);
+                    *listed = Some((folder, Instant::now(), files));
+                }
+                let files = listed.as_ref().map(|(_, _, files)| files.as_slice());
+                complete::files(from, &name, files.unwrap_or_default())
+            }
+        }
     }
 
     // ── The status line ───────────────────────────────────────────────
@@ -233,6 +356,7 @@ impl Ctx {
             state.mode = state.picked_mode;
             state.sessions_open = false;
             state.loading = false;
+            state.queue_back();
             state.no_session();
             (old, marked)
         };
@@ -285,6 +409,8 @@ impl Ctx {
             return;
         }
         self.reset();
+        // Its account may have been changed meanwhile.
+        self.find_agents();
         self.draw();
         self.reload_sessions();
         self.refresh_status();
@@ -317,7 +443,8 @@ impl Ctx {
                 state.loading = false;
                 match past {
                     Ok((past, model)) => {
-                        state.chat.restore(past);
+                        let data_dir = state.data_dir.clone();
+                        state.chat.restore(past, &data_dir);
                         state.chat.model = model.unwrap_or_default();
                     }
                     Err(e) => state.chat.entries.push(Entry::Error(e)),
@@ -325,6 +452,7 @@ impl Ctx {
             }
             ctx.draw();
             ctx.refresh_status();
+            ctx.send_next();
         });
     }
 
@@ -354,108 +482,191 @@ impl Ctx {
 
     /// The `claude` of the conversation, started if it isn't.
     fn claude(&self) -> Result<Arc<Process>, String> {
-        let (account, folder, mode, resume, generation) = {
-            let mut state = self.lock();
-            if let Some(running) = &state.running {
-                return Ok(running.claude.clone());
-            }
-            let account = state.account().cloned().ok_or("no account")?;
-            let folder = state.folder().ok_or("no folder")?.to_path_buf();
-            state.generation += 1;
-            (
-                account,
-                folder,
-                state.mode,
-                state.chat.session.clone(),
-                state.generation,
-            )
-        };
-        let ctx = self.clone();
-        let (model, extra) = {
-            let state = self.lock();
-            // A conversation taken up again keeps its own.
-            let own = Some(&state.chat.model).filter(|m| resume.is_some() && !m.is_empty());
-            (
-                own.unwrap_or(&state.model).clone(),
-                state.extra_args.clone(),
-            )
-        };
-        let arguments = protocol::arguments(mode, resume.as_deref(), &model, &extra);
-        let claude = Arc::new(process::start(
-            &account,
-            &folder,
-            &arguments,
-            move |said| {
-                ctx.heard(generation, said);
-            },
-        )?);
-        claude.send(&protocol::control("init", json!({"subtype": "initialize"})))?;
+        // Locked until it is known: one that ends at once is heard after.
         let mut state = self.lock();
+        if let Some(running) = &state.running {
+            return Ok(running.claude.clone());
+        }
+        let account = state.account().cloned().ok_or("no account")?;
+        let folder = state.folder().ok_or("no folder")?.to_path_buf();
+        state.generation += 1;
+        let (mode, generation) = (state.mode, state.generation);
+        let resume = state.chat.session.clone();
+        // A conversation taken up again keeps its own model.
+        let own = Some(&state.chat.model).filter(|m| resume.is_some() && !m.is_empty());
+        let picked = state.chat.picked_model.as_ref();
+        let arguments = protocol::arguments(
+            mode,
+            resume.as_deref(),
+            picked.or(own).unwrap_or(&state.model),
+            !state.old_claude,
+            &state.extra_args,
+        );
+        let ctx = self.clone();
+        let heard = move |said| ctx.heard(generation, said);
+        let claude = Arc::new(process::start(&account, &folder, &arguments, heard)?);
         state.chat.folder = Some(folder);
         state.running = Some(Running {
             claude: claude.clone(),
             started: mode,
         });
+        drop(state);
+        // If it can't hear it, the message says so.
+        let _ = claude.send(&protocol::control("init", json!({"subtype": "initialize"})));
         Ok(claude)
     }
 
-    pub fn send(&self, message: &str) {
-        let message = message.trim();
-        let folder = {
+    /// Says something to the assistant, or keeps it until it is done.
+    pub fn send(&self, message: Message) {
+        if message.is_empty() {
+            return;
+        }
+        self.lock().queue.push(message);
+        self.send_next();
+        self.draw();
+    }
+
+    /// What waits is said, when nothing else is.
+    pub(super) fn send_next(&self) {
+        let message = {
             let mut state = self.lock();
-            if message.is_empty() || state.chat.busy || state.loading {
-                state.draft = message.to_string();
+            if state.sending || state.chat.busy || state.loading || state.queue.is_empty() {
                 return;
             }
-            state.folder().map(Path::to_path_buf)
+            state.sending = true;
+            state.queue.remove(0)
         };
-        let Some(folder) = folder else { return };
-        if !folder.is_dir() {
+        // The user may be asked something first, and `claude` started.
+        let ctx = self.clone();
+        std::thread::spawn(move || ctx.deliver(message));
+    }
+
+    fn deliver(&self, message: Message) {
+        let failed = self.say(&message).err();
+        {
             let mut state = self.lock();
-            state.draft = message.to_string();
+            state.sending = false;
+            if let Some(why) = failed {
+                state.queue_back();
+                state.give_back(message);
+                if let Some(why) = why {
+                    state.chat.entries.push(Entry::Error(why));
+                }
+            }
+        }
+        self.draw();
+        // It may be answered already.
+        self.send_next();
+    }
+
+    /// Why it can't be said, unless the user knows.
+    fn say(&self, message: &Message) -> Result<(), Option<String>> {
+        let folder = self.lock().folder().map(Path::to_path_buf).ok_or(None)?;
+        if !folder.is_dir() {
             let gone = t!("ai.folder_gone", folder = folder.display());
-            state.chat.entries.push(Entry::Error(gone.into_owned()));
-            drop(state);
-            self.draw();
-            return;
+            return Err(Some(gone.into_owned()));
+        }
+        let mut seen = Vec::new();
+        for path in &message.pictures {
+            seen.push((path.clone(), pictures::read(path).map_err(Some)?));
         }
         if !self.trusts(&folder) {
-            self.lock().draft = message.to_string();
-            self.draw();
-            return;
+            return Err(None);
         }
         if self.lock().is_acp() {
-            self.send_acp(message);
-            return;
+            self.send_acp(message, seen);
+            return Ok(());
         }
-        let started = self.claude();
-        let claude = match started {
-            Ok(claude) => claude,
-            Err(e) => {
-                let mut state = self.lock();
-                state.draft = message.to_string();
-                state.chat.entries.push(Entry::Error(e));
-                drop(state);
-                self.draw();
-                return;
-            }
-        };
         {
             let mut state = self.lock();
             state.since = Some(SystemTime::now());
             state.held.clear();
-            state.chat.user(message);
-            state.draft.clear();
+            state.chat.user(message.clone());
         }
-        if let Err(e) = claude.send(&protocol::user_message(message)) {
-            let old = {
-                let mut state = self.lock();
-                state.chat.ended(&t!("ai.gone"), Some(e));
-                state.generation += 1;
-                state.running.take()
+        self.draw();
+        let claude = self.claude().map_err(|e| {
+            let mut state = self.lock();
+            state.chat.entries.pop();
+            state.chat.busy = false;
+            Some(e)
+        })?;
+        let seen: Vec<_> = seen.into_iter().map(|(_, picture)| picture).collect();
+        if let Err(e) = claude.send(&protocol::user_message(&message.text, &seen)) {
+            // It ended: why is heard in a moment.
+            let is_there = || {
+                let state = self.lock();
+                let running = state.running.as_ref();
+                running.is_some_and(|r| Arc::ptr_eq(&r.claude, &claude))
             };
-            drop(old);
+            let end = Instant::now() + Duration::from_secs(5);
+            while is_there() {
+                if Instant::now() < end {
+                    std::thread::sleep(FRAME);
+                    continue;
+                }
+                let old = {
+                    let mut state = self.lock();
+                    state.chat.ended(&t!("ai.gone"), Some(e));
+                    state.queue_back();
+                    state.generation += 1;
+                    state.running.take()
+                };
+                drop(old);
+                break;
+            }
         }
+        Ok(())
+    }
+
+    /// Files given to the assistant: it sees the pictures, the others are
+    /// named.
+    pub fn attach(&self, files: Vec<PathBuf>) {
+        for path in files {
+            if pictures::is_picture(&path) {
+                let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+                if size > pictures::MOST {
+                    let most = pictures::MOST / (1024 * 1024);
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.host
+                        .error(t!("ai.picture_too_big", file = name, most = most));
+                    continue;
+                }
+                let mut state = self.lock();
+                if !state.attached.contains(&path) {
+                    state.attached.push(path);
+                }
+            } else {
+                let mut state = self.lock();
+                let name = mention::mention(&path, state.folder(), None);
+                state.draft = mention::added(&state.draft, &name);
+            }
+        }
+        self.draw();
+    }
+
+    /// The user picked a model of Claude Code, by its name: for this
+    /// conversation and the next ones.
+    fn set_model(&self, label: &str) {
+        let value = {
+            let mut state = self.lock();
+            let (models, old) = state.claude_models();
+            let value = models.into_iter().find(|(_, l)| l == label).map(|(v, _)| v);
+            let Some(value) = value.filter(|v| *v != old) else {
+                return;
+            };
+            if state.running.is_some() || state.chat.session.is_some() {
+                state.chat.picked_model = Some(value.clone());
+            }
+            state.model = if value == DEFAULT {
+                String::new()
+            } else {
+                value.clone()
+            };
+            state.draft_model = state.model.clone();
+            state.save();
+            value
+        };
+        self.control(json!({"subtype": "set_model", "model": value}));
         self.draw();
     }
 
@@ -475,7 +686,9 @@ impl Ctx {
 
     pub fn stop(&self) {
         let (busy, acp) = {
-            let state = self.lock();
+            let mut state = self.lock();
+            // Not said after all. What is sent from now on will be.
+            state.queue_back();
             (state.chat.busy, state.is_acp())
         };
         match (busy, acp) {
@@ -561,6 +774,22 @@ impl Ctx {
                     if state.generation != generation {
                         return;
                     }
+                    // It does not know an argument: started again without it.
+                    if errors.contains(protocol::THINKING) && !state.old_claude {
+                        state.old_claude = true;
+                        let last = state.chat.entries.pop();
+                        state.chat.busy = false;
+                        if let Some(Entry::User(message)) = last {
+                            state.queue.insert(0, message);
+                        } else {
+                            state.chat.entries.extend(last);
+                        }
+                        let old = state.running.take();
+                        drop(state);
+                        drop(old);
+                        self.send_next();
+                        return;
+                    }
                     // Ended on its own: while it worked, that is a failure.
                     let why = state.chat.busy.then(|| {
                         if errors.is_empty() {
@@ -570,6 +799,7 @@ impl Ctx {
                         }
                     });
                     state.chat.ended(&t!("ai.gone"), why);
+                    state.queue_back();
                     state.running.take()
                 };
                 drop(old);
@@ -600,7 +830,7 @@ impl Ctx {
             Event::Tool(tool) => self.hold(std::slice::from_ref(tool)),
             _ => {}
         }
-        let piece = matches!(event, Event::Delta(_));
+        let piece = matches!(event, Event::Delta(_) | Event::Thinking(_));
         let effects = {
             let mut state = self.lock();
             if state.generation != generation {
@@ -665,7 +895,17 @@ impl Ctx {
                 self.lock().mode = mode;
                 self.draw();
             }
-            Effect::TurnEnded => {
+            Effect::Offers { models, commands } => {
+                self.lock().offers(models, commands);
+                self.draw();
+            }
+            Effect::TurnEnded { failed } => {
+                if failed {
+                    self.lock().queue_back();
+                    self.draw();
+                } else {
+                    self.send_next();
+                }
                 self.reload_sessions();
                 self.refresh_status();
             }
@@ -916,10 +1156,7 @@ impl Ctx {
                 .and_then(|i: usize| ui::SUGGESTIONS.get(i));
             if let Some(key) = key {
                 // What is being typed is not what is sent: it stays.
-                let typed = self.lock().draft.clone();
-                self.send(&t!(*key));
-                self.lock().draft = typed;
-                self.draw();
+                self.send(t!(*key).as_ref().into());
             }
             return;
         }
@@ -928,6 +1165,36 @@ impl Ctx {
                 let mut state = self.lock();
                 if !state.chat.open.remove(&first) {
                     state.chat.open.insert(first);
+                }
+            }
+            self.draw();
+            return;
+        }
+        if let Some(id) = action.strip_prefix("output|") {
+            {
+                let mut state = self.lock();
+                if !state.chat.outputs.remove(id) {
+                    state.chat.outputs.insert(id.to_string());
+                }
+            }
+            self.draw();
+            return;
+        }
+        if let Some((what, index)) = action
+            .split_once('|')
+            .filter(|(what, _)| matches!(*what, "attached.drop" | "queue.drop" | "queue.edit"))
+        {
+            if let Ok(index) = index.parse::<usize>() {
+                let mut state = self.lock();
+                if what == "attached.drop" {
+                    if index < state.attached.len() {
+                        state.attached.remove(index);
+                    }
+                } else if index < state.queue.len() {
+                    let message = state.queue.remove(index);
+                    if what == "queue.edit" {
+                        state.give_back(message);
+                    }
                 }
             }
             self.draw();
@@ -1007,7 +1274,45 @@ impl Ctx {
                 // first, so that emptying it is a change.
                 self.lock().draft.clone_from(&message);
                 self.draw();
-                self.send(&message);
+                let message = {
+                    let mut state = self.lock();
+                    let draft = std::mem::take(&mut state.draft);
+                    Message {
+                        pictures: std::mem::take(&mut state.attached),
+                        ..draft.as_str().into()
+                    }
+                };
+                if message.is_empty() {
+                    self.draw();
+                }
+                self.send(message);
+            }
+            "attach" => {
+                if let Some(given) = Attached::from_event(event) {
+                    self.attach(given.files);
+                }
+            }
+            "add" => match self.host.pick_file(t!("ai.add_file"), &[]) {
+                Ok(Some(path)) => self.attach(vec![path]),
+                _ => self.draw(),
+            },
+            "height" => {
+                {
+                    let mut state = self.lock();
+                    let height = event.value.as_ref().and_then(Value::as_f64);
+                    state.field_height = height.map(|h| h as f32);
+                    state.save();
+                }
+                self.draw();
+            }
+            "model" => self.set_model(value.unwrap_or_default()),
+            "todos" => {
+                {
+                    let mut state = self.lock();
+                    let shown = ui::todos_shown(&state);
+                    state.chat.todos_open = Some(!shown);
+                }
+                self.draw();
             }
             "stop" => self.stop(),
             "new" => self.new_conversation(),

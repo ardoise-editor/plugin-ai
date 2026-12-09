@@ -23,15 +23,36 @@ const FAKE: &str = r#"#!/bin/sh
 echo "$@" >> "$FAKE_LOG.args"
 echo "$CLAUDE_CONFIG_DIR" >> "$FAKE_LOG.account"
 say() { printf '%s\n' "$1"; }
+case "$*" in *thinking-display*) if [ -e "$FAKE_LOG.old" ]; then echo "error: unknown option '--thinking-display'" >&2; exit 1; fi ;; esac
 done_() { say '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.25,"modelUsage":{"m":{"contextWindow":1000}}}'; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_LOG.in"
   case "$line" in
+    *'"initialize"'*)
+      say '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"models":[{"value":"default","displayName":"Default (recommended)","resolvedModel":"claude-opus-5-5"},{"value":"sonnet","displayName":"Sonnet 5.5","resolvedModel":"claude-sonnet-5-5"},{"value":"haiku","displayName":"Haiku 5.5","resolvedModel":"claude-haiku-5-5"}],"commands":[{"name":"compact","description":"Make it shorter"},{"name":"cost","description":"What it costs"}]}}}' ;;
     *'"type":"user"'*)
       say '{"type":"system","subtype":"init","session_id":"11111111-2222","model":"claude-opus-5-5","permissionMode":"default"}'
       say '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":4000000000},"seven_day":{"utilization":0.1,"resetsAt":4000000000}}}}'
       case "$line" in
         *hang*) ;;
+        *slow*)
+          while [ ! -e "$FAKE_LOG.go" ]; do sleep 0.05; done
+          say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Slowly done."}]}}'; done_ ;;
+        *broken*)
+          while [ ! -e "$FAKE_LOG.go" ]; do sleep 0.05; done
+          say '{"type":"result","subtype":"error","is_error":true,"result":"Limit reached"}' ;;
+        *tasks*)
+          say '{"type":"stream_event","parent_tool_use_id":null,"event":{"delta":{"type":"thinking_delta","thinking":"Let me see."}}}'
+          say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"thinking","thinking":"Let me see."}]}}'
+          for n in 1 2; do
+            say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"c'$n'","name":"TaskCreate","input":{"subject":"Step '$n'"}}]}}'
+            say '{"type":"user","tool_use_result":{"task":{"id":"'$n'","subject":"Step '$n'"}},"message":{"content":[{"type":"tool_result","tool_use_id":"c'$n'","content":"ok"}]}}'
+          done
+          say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"u1","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}}]}}'
+          say '{"type":"user","tool_use_result":{"success":true},"message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"ok"}]}}'
+          say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"b9","name":"Bash","input":{"command":"seq 2"}}]}}'
+          say '{"type":"user","tool_use_result":{"stdout":"1\n2"},"message":{"content":[{"type":"tool_result","tool_use_id":"b9","content":"first line\nsecond line"}]}}'
+          done_ ;;
         *shell*)
           say '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"{ echo B=2; } >> .env"}}],"usage":{"input_tokens":1,"output_tokens":0}}}'
           sleep 0.4
@@ -73,6 +94,8 @@ struct Editor {
     picked: Value,
     /// What `editor/activeFile` is answered.
     active: Value,
+    /// What the plugin answered last.
+    answer: Option<Value>,
 }
 
 impl Editor {
@@ -107,12 +130,13 @@ impl Editor {
             status: None,
             heard: Vec::new(),
             active: Value::Null,
+            answer: None,
             picked: Value::Null,
         };
         editor.send(Message::request(
             1,
             "initialize",
-            json!({"api": 1, "app_version": "2.11.0", "settings": {"locale": "en", "dark": true},
+            json!({"api": 1, "app_version": "2.22.0", "settings": {"locale": "en", "dark": true},
                    "workspace": [], "plugin_dir": env!("CARGO_MANIFEST_DIR"), "data_dir": data}),
         ));
         editor
@@ -174,7 +198,7 @@ impl Editor {
                     self.heard.push((method, params));
                 }
             }
-            Message::Response { .. } => {}
+            Message::Response { result, .. } => self.answer = result.ok(),
         }
     }
 
@@ -195,6 +219,19 @@ impl Editor {
         self.until(&format!("the panel to show {needle}"), |e| {
             e.panel.contains(needle)
         });
+    }
+
+    /// What the plugin offers at the end of a text of the field.
+    fn completes(&mut self, text: &str) -> Value {
+        self.answer = None;
+        self.send(Message::request(
+            7,
+            "completion/request",
+            json!({"panel": "chat", "editor": "prompt", "text": text,
+                   "offset": text.chars().count()}),
+        ));
+        self.until("the completions", |e| e.answer.is_some());
+        self.answer.take().unwrap()
     }
 
     fn hears(&mut self, method: &str, needle: &str) -> Value {
@@ -501,17 +538,15 @@ fn a_conversation_with_its_permissions_changes_and_choices() {
     // A new one takes up nothing.
     editor.press("new", Value::Null);
     editor.shows("What should Claude do?");
-    editor.press("prompt", json!("1\n2\n3\n4"));
-    editor.shows("\"height\":83.0,\"id\":\"prompt\"");
+    editor.press("prompt", json!("1\n2\n3\n4\n5\n6\n7"));
+    editor.shows("\"height\":131.75,\"id\":\"prompt\"");
     editor.press("prompt", json!("being typed"));
-    editor.shows("\"height\":66.75,\"id\":\"prompt\"");
+    editor.shows("\"height\":99.25,\"id\":\"prompt\"");
     editor.press("suggest|0", Value::Null);
     editor.shows("\"text\":\"Explain this project\"");
     editor.shows("Hello from the fake.");
     editor.shows("\"value\":\"being typed\"");
-    editor.until("the end of the turn", |e| {
-        e.panel.contains("\"action\":\"send\"")
-    });
+    editor.until("the end of the turn", |e| !e.panel.contains("\"stop\""));
     editor.press("new", Value::Null);
     editor.shows("It works in /…/project · It will ask before acting.");
     editor.press("send", json!("hello new"));
@@ -655,6 +690,7 @@ fn what_goes_wrong_can_be_got_out_of() {
     editor.press(&format!("folder|{}", work.display()), Value::Null);
     editor.press("send", json!("hello"));
     editor.shows("Hello from the fake.");
+    editor.until("it is over", |e| !e.panel.contains("\"stop\""));
 
     // It says nothing more: asked twice to stop, it is ended, and the next
     // message takes the conversation up again.
@@ -686,6 +722,148 @@ fn what_goes_wrong_can_be_got_out_of() {
     editor.shows("\"value\":\"hello\"");
 }
 
+/// The 8 first bytes are all it takes to be one.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nthe rest";
+
+#[test]
+fn what_is_sent_waits_and_pictures_go_with_it() {
+    let home = home_with_nvm();
+    let work = home.path().join("work");
+    std::fs::write(work.join("my notes.txt"), "before\n").unwrap();
+    std::fs::write(home.path().join("shot.png"), PNG).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let log = home.path().join("log");
+    let said = || read(home.path().join("log.in"));
+    // Too old to say what it thinks: started again without asking for it.
+    std::fs::write(home.path().join("log.old"), "").unwrap();
+    let mut editor = Editor::start(home.path(), data.path(), &log);
+    editor.yes = true;
+    editor.notify("event/workspaceChanged", json!({"folders": [work]}));
+    editor.notify("panel/opened", json!({"panel": "chat"}));
+    editor.press(&format!("folder|{}", work.display()), Value::Null);
+
+    // What is given with the message: a picture is shown, a file is named.
+    let files = json!({"files": [home.path().join("shot.png"), work.join("my notes.txt")]});
+    editor.press("attach", files);
+    editor.shows("attached.drop|0");
+    editor.shows("@\\\"my notes.txt\\\" ");
+    editor.press("send", json!("slow please"));
+    editor.shows("\"stop\"");
+    editor.until("the picture to go", |e| !e.panel.contains("attached.drop"));
+    editor.shows("shot.png");
+    editor.until("claude to see it", |_| {
+        said().contains("\"media_type\":\"image/png\"")
+    });
+    assert_eq!(said().matches("\"type\":\"user\"").count(), 1);
+    let args = read(home.path().join("log.args"));
+    assert!(!args.lines().last().unwrap().contains("--thinking-display"));
+
+    // Sent while it works: they wait, and can be taken back.
+    for message in ["second", "third", "never mind"] {
+        editor.press("send", json!(message));
+        editor.shows(&format!("\"text\":\"{message}\""));
+    }
+    editor.shows("Will be sent when Claude is done:");
+    editor.press("queue.drop|2", Value::Null);
+    editor.press("queue.edit|1", Value::Null);
+    editor.shows("\"value\":\"third\"");
+    assert!(!said().contains("second"));
+    std::fs::write(home.path().join("log.go"), "").unwrap();
+    editor.until("the one left to be answered", |e| {
+        e.panel.contains("Slowly done.") && e.panel.contains("Hello from the fake.")
+    });
+    editor.until("it is over", |e| !e.panel.contains("\"stop\""));
+    assert!(said().contains("second") && !said().contains("never mind"));
+    assert!(!editor.panel.contains("queue.drop"));
+
+    // It goes wrong, or is stopped: what waits goes back in the field.
+    std::fs::remove_file(home.path().join("log.go")).unwrap();
+    editor.press("prompt", json!(""));
+    for (message, waits) in [("broken now", "after it"), ("hang now", "later")] {
+        editor.press("send", json!(message));
+        editor.shows("\"stop\"");
+        editor.press("send", json!(waits));
+        editor.shows("queue.drop|0");
+        if message.starts_with("hang") {
+            editor.press("stop", Value::Null);
+        } else {
+            std::fs::write(home.path().join("log.go"), "").unwrap();
+            editor.shows("Limit reached");
+        }
+        editor.shows(&format!("\"value\":\"{waits}\""));
+        assert!(!editor.panel.contains("queue.drop"));
+    }
+}
+
+#[test]
+fn the_models_the_commands_the_tasks_and_what_it_thinks() {
+    let home = home_with_nvm();
+    let work = home.path().join("work");
+    std::fs::create_dir(work.join("src")).unwrap();
+    std::fs::write(work.join("src/main.rs"), "").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let log = home.path().join("log");
+    std::fs::write(
+        data.path().join("settings.json"),
+        json!({"trusted": [work], "field_height": 222.0}).to_string(),
+    )
+    .unwrap();
+    let mut editor = Editor::start(home.path(), data.path(), &log);
+    editor.notify("event/workspaceChanged", json!({"folders": [work]}));
+    editor.notify("panel/opened", json!({"panel": "chat"}));
+    editor.shows("\"height\":222.0,\"id\":\"prompt\"");
+    // Trusted already: what it offers is known before anything is said.
+    editor.press(&format!("folder|{}", work.display()), Value::Null);
+    editor.shows("\"selected\":\"Default (Opus 5.5)\"");
+    assert!(!read(home.path().join("log.in")).contains("\"type\":\"user\""));
+    let found = editor.completes("/co");
+    assert_eq!(found["items"][0]["label"], "/compact");
+    assert_eq!(
+        editor.completes("see @ma")["items"][0]["label"],
+        "src/main.rs"
+    );
+    assert_eq!(editor.completes("see @ma")["from"], 4);
+
+    // Picked: for this conversation, at once.
+    editor.press("model", json!("Haiku 5.5"));
+    editor.shows("\"selected\":\"Haiku 5.5\"");
+    editor.press("send", json!("tasks"));
+    editor.shows("Tasks 1/2");
+    editor.shows("○ Step 2");
+    editor.shows("Let me see.");
+    editor.until("it is over", |e| !e.panel.contains("\"stop\""));
+    assert!(!editor.panel.contains("TaskCreate"), "{}", editor.panel);
+    let args = read(home.path().join("log.args"));
+    let last = args.lines().last().unwrap();
+    assert!(last.contains("--model haiku"), "{last}");
+    assert!(last.contains("--thinking-display summarized"), "{last}");
+    assert!(last.contains("--allowedTools=TaskCreate"), "{last}");
+    editor.press("model", json!("Sonnet 5.5"));
+    editor.shows("\"selected\":\"Sonnet 5.5\"");
+    let told = |log: &str| log.contains("\"model\":\"sonnet\"") && log.contains("set_model");
+    editor.until("claude to be told", |_| {
+        told(&read(home.path().join("log.in")))
+    });
+
+    // What a command printed is shown when asked for; the list is folded.
+    assert!(!editor.panel.contains("second line"));
+    editor.press("output|b9", Value::Null);
+    editor.shows("first line\\nsecond line");
+    editor.press("todos", Value::Null);
+    editor.until("the list to fold", |e| !e.panel.contains("○ Step 2"));
+
+    // The height of the field is kept, or that of its text again.
+    editor.press("height", json!(150));
+    editor.shows("\"height\":150.0,\"id\":\"prompt\"");
+    assert!(read(data.path().join("settings.json")).contains("\"field_height\": 150.0"));
+    editor.press("height", Value::Null);
+    editor.shows("\"height\":99.25,\"id\":\"prompt\"");
+    // Added by the button.
+    editor.picked = json!(work.join("src/main.rs"));
+    editor.press("add", Value::Null);
+    editor.shows("@src/main.rs ");
+}
+
 #[test]
 fn a_conversation_with_another_agent() {
     let work = tempfile::tempdir().unwrap();
@@ -699,8 +877,8 @@ fn a_conversation_with_another_agent() {
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(project.join("notes.txt"), "first\nbefore\n").unwrap();
     std::fs::write(
-        data.join("agents.json"),
-        json!([{"name": "Tester", "command": [agent]}]).to_string(),
+        data.join("settings.json"),
+        json!({"agents": {"own-1": {"name": "Tester", "program": agent}}}).to_string(),
     )
     .unwrap();
     let log = root.join("fake");
@@ -901,7 +1079,7 @@ fn the_settings_of_an_agent_reach_the_chat() {
 
     // Its program is picked: it waits for Apply, then the chat offers it.
     editor.picked = json!(agent);
-    on_page(&mut editor, "browse|Codex", Value::Null);
+    on_page(&mut editor, "browse|program|Codex", Value::Null);
     editor.hears("settings/pending", "\"count\":1");
     assert!(!data.join("settings.json").exists());
     editor.notify("settings/apply", json!({"panel": "settings"}));
@@ -931,4 +1109,131 @@ fn the_settings_of_an_agent_reach_the_chat() {
     editor.hears("settings/pending", "\"count\":0");
     chat(&mut editor);
     assert!(!editor.panel.contains("\"Codex\""), "{}", editor.panel);
+}
+
+#[test]
+fn accounts_and_agents_are_added_in_the_settings() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let [home, data, client] = ["home", "data", "client"].map(|n| root.join(n));
+    for dir in [&home, &data, &client, &home.join(".claude-team/projects")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let program = |name: &str, code: &str| {
+        let file = root.join(name);
+        std::fs::write(&file, code).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    };
+    // Says which folder and variable it is given, then is the agent.
+    let told = root.join("told");
+    let agent = program("agent", AGENT);
+    let says = program(
+        "says",
+        &format!(
+            "#!/bin/sh\necho \"$CODEX_HOME $MINE\" >> '{}'\nexec '{}' \"$@\"\n",
+            told.display(),
+            agent.display()
+        ),
+    );
+    let claude = program(
+        "claude",
+        &format!(
+            "#!/bin/sh\necho \"claude $CLAUDE_CONFIG_DIR\" >> '{}'\n",
+            told.display()
+        ),
+    );
+    let on_page = |e: &mut Editor, action: &str, value: Value| {
+        e.notify(
+            "ui/event",
+            json!({"panel": "settings", "action": action, "value": value}),
+        );
+    };
+    let page = |e: &mut Editor, ai: &str| {
+        e.notify("panel/opened", json!({"panel": "settings"}));
+        on_page(e, "ai", json!(ai));
+        e.until("the page", |e| {
+            e.panel.contains(&format!("account.add|{ai}"))
+        });
+    };
+    let apply = |e: &mut Editor| {
+        e.notify("settings/apply", json!({"panel": "settings"}));
+        e.hears("settings/pending", "\"count\":0");
+        e.notify("panel/opened", json!({"panel": "chat"}));
+        e.until("the chat", |e| e.panel.contains("\"id\":\"account\""));
+    };
+
+    let log = root.join("fake");
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("settings/mode", json!({"draft": true}));
+
+    editor.yes = true;
+
+    // Claude: the one found gets another name, one elsewhere is added.
+    page(&mut editor, "Claude");
+    let team = home.join(".claude-team").display().to_string();
+    assert!(editor.panel.contains(&team), "{}", editor.panel);
+    on_page(
+        &mut editor,
+        &format!("account.name|Claude|{team}"),
+        json!("work"),
+    );
+    on_page(&mut editor, "program|Claude", json!(claude));
+    on_page(&mut editor, "account.add|Claude", Value::Null);
+    editor.shows("account.drop|Claude|a1");
+    editor.picked = json!(client);
+    on_page(&mut editor, "browse|dir|Claude|a1", Value::Null);
+    editor.shows(&client.display().to_string());
+    assert!(!data.join("settings.json").exists(), "not before Apply");
+    apply(&mut editor);
+    assert!(editor.panel.contains("Claude · work"), "{}", editor.panel);
+    assert!(!editor.panel.contains("Claude · team"), "{}", editor.panel);
+    editor.press("account", json!("Claude · client"));
+    editor.until("the account", |_| {
+        read(data.join("settings.json")).contains("\"account\": \"client\"")
+    });
+    editor.press("send", json!("hello"));
+    editor.until("it to be started", |_| {
+        told.exists() && read(told.clone()).contains(&format!("claude {}", client.display()))
+    });
+
+    // Another account of an AI, and an AI the plugin does not know.
+    page(&mut editor, "Codex");
+    on_page(&mut editor, "program|Codex", json!(says));
+    on_page(&mut editor, "account.add|Codex", Value::Null);
+    on_page(&mut editor, "account.name|Codex|a1", json!("pro"));
+    on_page(&mut editor, "dir|Codex|a1", json!("~/codex-pro"));
+    on_page(&mut editor, "own.add", Value::Null);
+    editor.shows("own.drop|own-1");
+    on_page(&mut editor, "name|own-1", json!("Mine"));
+    on_page(&mut editor, "program|own-1", json!(says));
+    on_page(&mut editor, "env|own-1", json!("MINE=yes"));
+    apply(&mut editor);
+    editor.press("account", json!("Codex · pro"));
+    editor.shows("What should Codex · pro do?");
+    let folder = home.join("codex-pro");
+    editor.until("its folder", |_| {
+        read(told.clone()).contains(&format!("{} \n", folder.display()))
+    });
+    editor.press("account", json!("Mine"));
+    editor.shows("What should Mine do?");
+    editor.until("its variable", |_| read(told.clone()).contains(" yes\n"));
+
+    // Found again at the next start; removed, they are no longer offered.
+    drop(editor);
+    let mut editor = Editor::start(&home, &data, &log);
+    editor.notify("settings/mode", json!({"draft": true}));
+    editor.notify("panel/opened", json!({"panel": "chat"}));
+    editor.shows("What should Mine do?");
+    editor.press("account", json!("Claude · work"));
+    editor.shows("What should Claude do?");
+    page(&mut editor, "Codex");
+    on_page(&mut editor, "account.drop|Codex|a1", Value::Null);
+    on_page(&mut editor, "own.drop|own-1", Value::Null);
+    on_page(&mut editor, "account.on|Claude|a1", json!(false));
+    apply(&mut editor);
+    for gone in ["Codex · pro", "\"Mine\"", "Claude · client"] {
+        assert!(!editor.panel.contains(gone), "{gone}: {}", editor.panel);
+    }
+    assert!(folder.is_dir(), "its folder stays");
 }

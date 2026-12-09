@@ -1,25 +1,38 @@
 //! The agents of this machine: those known whose program is found, and those
-//! of `agents.json`. The plugin installs none and keeps no key: each logs in
-//! by itself.
+//! added in the settings page, with their accounts. The plugin installs none:
+//! each logs in by itself.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
-
 use crate::claude::protocol::words;
+use crate::config::{self, Configs, Profile, CLAUDE};
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpAgent {
+    /// What finds it again: the AI, and its account when it isn't the usual
+    /// one.
+    pub id: String,
+    /// The AI it is an account of.
+    pub ai: String,
     pub name: String,
     /// The program and its arguments.
     pub command: Vec<String>,
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Of `agents.json`: started as it is written there.
-    #[serde(skip)]
-    pub own: bool,
+    /// The folder of the account, and the variable that says it.
+    pub folder: Option<(&'static str, PathBuf)>,
+    /// Not offered in the chat.
+    pub off: bool,
+}
+
+/// What finds an account of an AI again.
+pub fn id(ai: &str, profile: &Profile) -> String {
+    if profile.id.is_empty() {
+        ai.to_string()
+    } else {
+        format!("{ai}/{}", profile.id)
+    }
 }
 
 /// An agent known.
@@ -31,24 +44,12 @@ pub struct Known {
     arguments: &'static [&'static str],
     /// What is set for it unless the user set it.
     env: &'static [(&'static str, &'static str)],
+    /// The variable that gives it another folder, its login with it. Empty:
+    /// none does.
+    pub folder: &'static str,
     /// The command that installs it, for the settings page.
     pub install: &'static str,
 }
-
-/// What the settings page says of an agent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Config {
-    /// Not offered in the chat.
-    pub off: bool,
-    /// Its program; empty: the one found.
-    pub program: String,
-    /// More arguments, typed on one line.
-    pub args: String,
-}
-
-/// By the name of the agent.
-pub type Configs = BTreeMap<String, Config>;
 
 /// OpenCode changes files and runs commands without asking unless told so;
 /// this comes before what the folder says.
@@ -65,6 +66,7 @@ pub const KNOWN: &[Known] = &[
         program: "opencode",
         arguments: &["acp"],
         env: &[OPENCODE_ASKS],
+        folder: "XDG_DATA_HOME",
         install: "npm install -g --allow-scripts=opencode-ai opencode-ai",
     },
     Known {
@@ -72,6 +74,7 @@ pub const KNOWN: &[Known] = &[
         program: "codex-acp",
         arguments: &[],
         env: &[],
+        folder: "CODEX_HOME",
         install: "npm install -g @agentclientprotocol/codex-acp",
     },
     Known {
@@ -79,6 +82,7 @@ pub const KNOWN: &[Known] = &[
         program: "gemini",
         arguments: &["--acp"],
         env: &[],
+        folder: "GEMINI_CLI_HOME",
         install: "npm install -g @google/gemini-cli",
     },
     Known {
@@ -86,6 +90,7 @@ pub const KNOWN: &[Known] = &[
         program: "copilot",
         arguments: &["--acp"],
         env: &[],
+        folder: "COPILOT_HOME",
         install: "npm install -g @github/copilot",
     },
     Known {
@@ -93,6 +98,7 @@ pub const KNOWN: &[Known] = &[
         program: "vibe-acp",
         arguments: &[],
         env: &[],
+        folder: "VIBE_HOME",
         install: "uv tool install --python 3.14 mistral-vibe",
     },
     Known {
@@ -100,6 +106,8 @@ pub const KNOWN: &[Known] = &[
         program: "cursor-agent",
         arguments: &["acp"],
         env: &[],
+        // `CURSOR_CONFIG_DIR` leaves its login where it was.
+        folder: "",
         install: "curl -fsS https://cursor.com/install | bash",
     },
     Known {
@@ -107,6 +115,7 @@ pub const KNOWN: &[Known] = &[
         program: "qwen",
         arguments: &["--acp"],
         env: &[],
+        folder: "QWEN_HOME",
         install: "npm install -g @qwen-code/qwen-code",
     },
     Known {
@@ -114,6 +123,7 @@ pub const KNOWN: &[Known] = &[
         program: "kimi",
         arguments: &["acp"],
         env: &[],
+        folder: "KIMI_CODE_HOME",
         install: "npm install -g --allow-scripts=@moonshot-ai/kimi-code @moonshot-ai/kimi-code",
     },
     Known {
@@ -121,6 +131,7 @@ pub const KNOWN: &[Known] = &[
         program: "grok",
         arguments: &["agent", "stdio"],
         env: &[],
+        folder: "GROK_HOME",
         install: "npm install -g --allow-scripts=@xai-official/grok @xai-official/grok",
     },
     Known {
@@ -128,6 +139,8 @@ pub const KNOWN: &[Known] = &[
         program: "goose",
         arguments: &["acp"],
         env: &[],
+        // Its keys are in the keyring, whatever its folder.
+        folder: "",
         install: "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
     },
 ];
@@ -170,48 +183,84 @@ pub fn folders(home: &Path, path: &str) -> Vec<PathBuf> {
     folders
 }
 
-/// The agents known that are found, then those of `agents.json` (a name
-/// already there is replaced). Those turned off are among them.
-pub fn detect(folders: &[PathBuf], extra: Option<&str>, configs: &Configs) -> Vec<AcpAgent> {
-    let mut agents: Vec<AcpAgent> = KNOWN
-        .iter()
-        .filter_map(|known| {
-            let config = configs.get(known.name).cloned().unwrap_or_default();
-            let program = if config.program.is_empty() {
-                folders
-                    .iter()
-                    .map(|f| f.join(known.program))
-                    .find(|p| p.is_file())?
-            } else {
-                // Not from the folder the plugin happens to run in.
-                let chosen = PathBuf::from(&config.program);
-                (chosen.is_absolute() && chosen.is_file()).then_some(chosen)?
-            };
-            let mut command = vec![program.to_str()?.to_string()];
-            command.extend(known.arguments.iter().map(|a| a.to_string()));
-            command.extend(words(&config.args));
-            let env = known
-                .env
+/// Whether an AI is one the user added.
+pub fn is_own(ai: &str) -> bool {
+    ai != CLAUDE && !KNOWN.iter().any(|k| k.name == ai)
+}
+
+/// The accounts of an AI before the user says anything: the usual one.
+pub fn usual() -> Vec<Profile> {
+    vec![Profile::default()]
+}
+
+/// The agents known that are found, then those the user added, with their
+/// accounts. Those turned off are among them.
+pub fn detect(folders: &[PathBuf], home: &Path, configs: &Configs) -> Vec<AcpAgent> {
+    let mut agents: Vec<AcpAgent> = Vec::new();
+    let mut names = Vec::new();
+    let own = configs.keys().map(String::as_str).filter(|ai| is_own(ai));
+    for ai in KNOWN.iter().map(|k| k.name).chain(own) {
+        let known = KNOWN.iter().find(|k| k.name == ai);
+        let config = configs.get(ai).cloned().unwrap_or_default();
+        // Not from the folder the plugin happens to run in.
+        let chosen = |p: &str| config::path(home, p).filter(|p| p.is_file());
+        let program = match known.filter(|_| config.program.trim().is_empty()) {
+            Some(known) => {
+                let mut programs = folders.iter().map(|f| f.join(known.program));
+                programs.find(|p| p.is_file())
+            }
+            None => chosen(&config.program),
+        };
+        let Some(program) = program.as_deref().and_then(Path::to_str) else {
+            continue;
+        };
+        let mut command = vec![program.to_string()];
+        command.extend(
+            known
                 .iter()
+                .flat_map(|k| k.arguments)
+                .map(|a| a.to_string()),
+        );
+        command.extend(words(&config.args));
+        let label = match config.name.trim() {
+            "" if known.is_none() => Path::new(program)
+                .file_name()
+                .map_or(ai.to_string(), |f| f.to_string_lossy().into_owned()),
+            "" => ai.to_string(),
+            name => name.to_string(),
+        };
+        for profile in config.profiles(usual()) {
+            let variable = known.map_or("", |k| k.folder);
+            let dir = config::path(home, &profile.dir);
+            let folder = dir.filter(|_| profile.is_added() && !variable.is_empty());
+            let own = config::variables(&profile.env).unwrap_or_default();
+            // Nothing sets it apart: it would be the usual account.
+            if profile.is_added() && folder.is_none() && own.is_empty() {
+                continue;
+            }
+            let mut env: BTreeMap<String, String> = known
+                .iter()
+                .flat_map(|k| k.env)
                 .filter(|(key, _)| std::env::var_os(key).is_none())
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            Some(AcpAgent {
-                name: known.name.to_string(),
-                command,
+            env.extend(config::variables(&config.env).unwrap_or_default());
+            env.extend(own);
+            let name = match profile.shown_name() {
+                account if account.is_empty() => label.clone(),
+                account => format!("{label} · {account}"),
+            };
+            let name = config::unique(name, &names);
+            names.push(name.clone());
+            agents.push(AcpAgent {
+                id: id(ai, &profile),
+                ai: ai.to_string(),
+                name,
+                command: command.clone(),
                 env,
-                own: false,
-            })
-        })
-        .collect();
-    let extra: Vec<AcpAgent> = extra
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default();
-    for mut agent in extra.into_iter().filter(|a| !a.command.is_empty()) {
-        agent.own = true;
-        match agents.iter_mut().find(|a| a.name == agent.name) {
-            Some(old) => *old = agent,
-            None => agents.push(agent),
+                folder: folder.map(|folder| (variable, folder)),
+                off: config.off || profile.off,
+            });
         }
     }
     agents
@@ -234,6 +283,11 @@ impl AcpAgent {
             command.env("PATH", path);
         }
         command.envs(&self.env);
+        if let Some((variable, folder)) = &self.folder {
+            // Some want it to be there.
+            let _ = std::fs::create_dir_all(folder);
+            command.env(variable, folder);
+        }
         command
     }
 }
@@ -241,6 +295,7 @@ impl AcpAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     #[test]
     fn the_agents_installed_are_found_and_others_are_added() {
@@ -258,7 +313,7 @@ mod tests {
             .into_iter()
             .filter(|f| f.starts_with(home.path()))
             .collect();
-        let agents = detect(&folders, None, &Configs::new());
+        let agents = detect(&folders, home.path(), &Configs::new());
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["OpenCode", "Gemini"]);
         assert_eq!(agents[0].command[1..], ["acp"]);
@@ -272,15 +327,6 @@ mod tests {
                 .join(".nvm/versions/node/v26.13.0/bin")
                 .to_string_lossy()
         ));
-        let extra = r#"[{"name":"Gemini","command":["/g"],"env":{"A":"1"}},
-                        {"name":"Mine","command":["/m","acp"]},{"name":"None","command":[]}]"#;
-        let agents = detect(&folders, Some(extra), &Configs::new());
-        assert_eq!(agents.len(), 3);
-        assert_eq!(agents[1].env["A"], "1");
-        assert_eq!(agents[2].command, ["/m", "acp"]);
-        assert!(agents[1].own && !agents[0].own);
-        assert!(detect(&[], Some("not json"), &Configs::new()).is_empty());
-
         // The program and the arguments of the settings page.
         let mine = home.path().join("mine");
         std::fs::write(&mine, "").unwrap();
@@ -294,9 +340,92 @@ mod tests {
                 },
             )])
         };
-        let agents = detect(&[], None, &config(&mine));
+        let agents = detect(&[], home.path(), &config(&mine));
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].command, [mine.to_str().unwrap(), "--a", "b c"]);
-        assert!(detect(&[], None, &config(Path::new("/nowhere/codex"))).is_empty());
+        assert!(detect(&[], home.path(), &config(Path::new("/nowhere/codex"))).is_empty());
+    }
+
+    #[test]
+    fn an_ai_has_accounts_and_the_user_adds_his_own() {
+        let home = tempfile::tempdir().unwrap();
+        for program in ["codex-acp", "cursor-agent", "mine", "opencode"] {
+            std::fs::write(home.path().join(program), "").unwrap();
+        }
+        let account = |id: &str, name: &str, dir: &str, env: &str| Profile {
+            id: id.into(),
+            name: name.into(),
+            dir: dir.into(),
+            env: env.into(),
+            ..Profile::default()
+        };
+        let with = |accounts: Vec<Profile>| Config {
+            accounts,
+            env: "ALL=1 A=0".into(),
+            ..Config::default()
+        };
+        let mut configs = Configs::from([
+            (
+                "Codex".to_string(),
+                with(vec![
+                    account("a1", "pro", "~/codex-pro", ""),
+                    account("a2", "nowhere", "", ""),
+                ]),
+            ),
+            (
+                "Cursor".to_string(),
+                with(vec![account("a1", "pro", "~/ignored", "A=1")]),
+            ),
+            (
+                "OpenCode".to_string(),
+                with(vec![account("a1", "pro", "~/oc", "")]),
+            ),
+            (
+                "own-1".to_string(),
+                Config {
+                    name: "Codex".into(),
+                    program: "~/mine".into(),
+                    args: "acp".into(),
+                    ..Config::default()
+                },
+            ),
+        ]);
+        let folders = [home.path().to_path_buf()];
+        let agents = detect(&folders, home.path(), &configs);
+        let names: Vec<(&str, &str)> = agents
+            .iter()
+            .map(|a| (a.id.as_str(), a.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("OpenCode", "OpenCode"),
+                ("OpenCode/a1", "OpenCode · pro"),
+                ("Codex", "Codex"),
+                ("Codex/a1", "Codex · pro"),
+                ("Cursor", "Cursor"),
+                ("Cursor/a1", "Cursor · pro"),
+                ("own-1", "Codex 2"),
+            ]
+        );
+        // Another account of OpenCode asks before it acts, too.
+        assert!(agents[1].env.contains_key("OPENCODE_CONFIG_CONTENT"));
+        assert!(agents[2].folder.is_none());
+        let folder = home.path().join("codex-pro");
+        assert_eq!(agents[3].folder, Some(("CODEX_HOME", folder.clone())));
+        let command = agents[3].command(&folders);
+        assert!(folder.is_dir(), "made for it");
+        let set = |name: &str| command.get_envs().find(|(k, _)| *k == name).unwrap().1;
+        assert_eq!(set("CODEX_HOME"), Some(folder.as_os_str()));
+        assert_eq!(set("ALL"), Some("1".as_ref()));
+        // The variables of the account come after those of the AI.
+        assert!(agents[5].folder.is_none() && agents[5].env["A"] == "1");
+        assert_eq!(agents[6].command[1..], ["acp"]);
+
+        // The usual account is hidden, the other stays.
+        let codex = configs.get_mut("Codex").unwrap();
+        codex.change(&usual(), "", |p| p.off = true);
+        let agents = detect(&folders, home.path(), &configs);
+        assert!(agents[2].off && !agents[3].off);
     }
 }

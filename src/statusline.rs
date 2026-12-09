@@ -202,8 +202,7 @@ mod tests {
         let account = Account {
             name: "perso".into(),
             dir: dir.path().to_path_buf(),
-            standard: false,
-            program: None,
+            ..Account::default()
         };
         let command =
             r#"read -r line; printf '\033[32mok\033[0m %s\n%s' "$CLAUDE_CONFIG_DIR" "$line""#;

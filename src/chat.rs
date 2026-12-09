@@ -2,14 +2,36 @@
 //! says. Nothing here runs anything: it can be checked alone.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::acp::protocol::Login;
-use crate::agent::{Diff, Event, Kind, Limits, Request, ToolUse};
+use crate::agent::{Diff, Event, Kind, Limits, Model, Progress, Request, Slash, Todo, ToolUse};
 use crate::claude::history::Past;
 use crate::claude::protocol::Mode;
+
+/// What the user says: words, pictures, or both.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Message {
+    pub text: String,
+    pub pictures: Vec<PathBuf>,
+}
+
+impl Message {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.pictures.is_empty()
+    }
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Message {
+        Message {
+            text: text.trim().into(),
+            pictures: Vec::new(),
+        }
+    }
+}
 
 /// A question of the assistant with its choices, and what is picked.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -29,15 +51,22 @@ pub enum ToolState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
-    User(String),
+    User(Message),
     Answer {
         text: String,
         /// Still being written.
         writing: bool,
     },
+    /// What the assistant thinks before it answers or acts.
+    Thought {
+        text: String,
+        writing: bool,
+    },
     Tool {
         tool: ToolUse,
         state: ToolState,
+        /// What a command printed.
+        output: String,
         /// Used by an agent the assistant started.
         side: bool,
     },
@@ -62,6 +91,12 @@ pub struct Chat {
     pub entries: Vec<Entry>,
     /// What was done and is shown in full, by where it begins.
     pub open: BTreeSet<usize>,
+    /// The commands whose output is shown.
+    pub outputs: BTreeSet<String>,
+    /// What the assistant has to do, as it says it, and whether the list is
+    /// shown (none: as `ui::todos_shown` says).
+    pub todos: Vec<Todo>,
+    pub todos_open: Option<bool>,
     /// The id of the conversation, once the assistant said it.
     pub session: Option<String>,
     /// The folder it is held in, once begun.
@@ -70,6 +105,8 @@ pub struct Chat {
     /// Asked to stop: asked again, it is ended.
     pub stopping: bool,
     pub model: String,
+    /// The model the user picked since it began, as it is asked for.
+    pub picked_model: Option<String>,
     /// The tokens it holds, and the most the model takes.
     pub context: u64,
     pub context_window: u64,
@@ -93,26 +130,163 @@ pub enum Effect {
     Waiting,
     Limits(Limits),
     ModeChanged(Mode),
-    TurnEnded,
+    Offers {
+        models: Option<Vec<Model>>,
+        commands: Option<Vec<Slash>>,
+    },
+    /// `failed`: not as the user asked.
+    TurnEnded {
+        failed: bool,
+    },
+}
+
+/// The tools that keep the list of what is to do: it is shown instead.
+pub fn is_list(tool: &ToolUse) -> bool {
+    matches!(
+        tool.name.as_str(),
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet"
+    )
+}
+
+/// The most kept of what a command printed.
+const OUTPUT: usize = 20_000;
+
+/// What a command printed, to be read: without its colors, its beginning and
+/// its end when it is long.
+fn printed(text: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = text.trim_end().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                chars.by_ref().find(|c| ('@'..='~').contains(c));
+            }
+            // A line written again and again.
+            '\r' if chars.peek() != Some(&'\n') => plain.push('\n'),
+            '\r' => {}
+            c => plain.push(c),
+        }
+    }
+    let count = plain.chars().count();
+    if count <= OUTPUT {
+        return plain;
+    }
+    let start: String = plain.chars().take(OUTPUT / 4).collect();
+    let end: String = plain.chars().skip(count - OUTPUT * 3 / 4).collect();
+    format!("{start}\n…\n{end}")
 }
 
 impl Chat {
-    pub fn user(&mut self, text: &str) {
-        self.entries.push(Entry::User(text.to_string()));
+    pub fn user(&mut self, message: Message) {
+        self.forget_done();
+        self.entries.push(Entry::User(message));
         self.busy = true;
     }
 
-    fn tool_mut(&mut self, id: &str) -> Option<(&ToolUse, &mut ToolState)> {
+    /// Nothing is left to do: the list is not shown any more.
+    fn forget_done(&mut self) {
+        if self.todos.iter().all(|t| t.progress == Progress::Done) {
+            self.todos.clear();
+            self.todos_open = None;
+        }
+    }
+
+    fn tool_mut(&mut self, id: &str) -> Option<(&ToolUse, &mut ToolState, &mut String)> {
         self.entries.iter_mut().rev().find_map(|e| match e {
-            Entry::Tool { tool, state, .. } if tool.id == id => Some((&*tool, state)),
+            Entry::Tool {
+                tool,
+                state,
+                output,
+                ..
+            } if tool.id == id => Some((&*tool, state, output)),
             _ => None,
         })
+    }
+
+    /// A tool begins.
+    fn use_tool(&mut self, tool: ToolUse, side: bool) {
+        // An agent Claude started has a list of its own.
+        if let Some(todos) = tool.input["todos"]
+            .as_array()
+            .filter(|_| tool.name == "TodoWrite" && !side)
+        {
+            self.todos = todos
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Todo {
+                    id: i.to_string(),
+                    text: t["content"].as_str().unwrap_or_default().into(),
+                    progress: Progress::read(t["status"].as_str().unwrap_or_default()),
+                })
+                .collect();
+        }
+        self.entries.push(Entry::Tool {
+            tool,
+            state: ToolState::Running,
+            output: String::new(),
+            side,
+        });
+    }
+
+    /// A tool ended: how, and what it printed. Returns it.
+    fn tool_ended(&mut self, id: &str, error: bool, text: String, data: &Value) -> Option<ToolUse> {
+        let (tool, state, output) = self.tool_mut(id)?;
+        let tool = tool.clone();
+        if tool.kind == Kind::Command {
+            *output = printed(&text);
+        }
+        *state = if error {
+            ToolState::Failed(text)
+        } else {
+            ToolState::Done
+        };
+        if !error {
+            self.list_changed(&tool, data);
+        }
+        Some(tool)
+    }
+
+    /// What a tool of the list of things to do changed in it.
+    fn list_changed(&mut self, tool: &ToolUse, data: &Value) {
+        let said = |v: &Value, key: &str| v[key].as_str().map(str::to_string);
+        match tool.name.as_str() {
+            "TaskCreate" => {
+                let task = &data["task"];
+                let Some(id) = said(task, "id") else { return };
+                if self.todos.iter().all(|t| t.id != id) {
+                    self.todos.push(Todo {
+                        id,
+                        text: said(task, "subject")
+                            .or_else(|| said(&tool.input, "subject"))
+                            .unwrap_or_default(),
+                        progress: Progress::Todo,
+                    });
+                }
+            }
+            "TaskUpdate" => {
+                let id = said(&tool.input, "taskId").unwrap_or_default();
+                let status = said(&tool.input, "status");
+                if status.as_deref() == Some("deleted") {
+                    self.todos.retain(|t| t.id != id);
+                }
+                if let Some(todo) = self.todos.iter_mut().find(|t| t.id == id) {
+                    if let Some(status) = status {
+                        todo.progress = Progress::read(&status);
+                    }
+                    if let Some(text) = said(&tool.input, "subject") {
+                        todo.text = text;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The text being written ends where it is.
     pub fn settle(&mut self) {
         for entry in &mut self.entries {
-            if let Entry::Answer { writing, .. } = entry {
+            if let Entry::Answer { writing, .. } | Entry::Thought { writing, .. } = entry {
                 *writing = false;
             }
         }
@@ -151,24 +325,37 @@ impl Chat {
                 return mode.map(Effect::ModeChanged).into_iter().collect();
             }
             Event::ModeChanged(mode) => return vec![Effect::ModeChanged(mode)],
+            Event::Offers { models, commands } => return vec![Effect::Offers { models, commands }],
+            Event::Todos(todos) => self.todos = todos,
+            Event::Thinking(piece) => match self.entries.last_mut() {
+                Some(Entry::Thought {
+                    text,
+                    writing: true,
+                }) => text.push_str(&piece),
+                _ => {
+                    self.settle();
+                    self.entries.push(Entry::Thought {
+                        text: piece,
+                        writing: true,
+                    });
+                }
+            },
             Event::Delta(piece) => match self.entries.last_mut() {
                 Some(Entry::Answer {
                     text,
                     writing: true,
                 }) => text.push_str(&piece),
-                _ => self.entries.push(Entry::Answer {
-                    text: piece,
-                    writing: true,
-                }),
-            },
-            Event::Settled => self.settle(),
-            Event::UserPiece { text, new } => match self.entries.last_mut() {
-                Some(Entry::User(said)) if !new => said.push_str(&text),
                 _ => {
                     self.settle();
-                    self.entries.push(Entry::User(text));
+                    self.entries.push(Entry::Answer {
+                        text: piece,
+                        writing: true,
+                    });
                 }
             },
+            Event::Settled => self.settle(),
+            // With a picture: it is written down first, by who reads it back.
+            Event::UserPiece { text, new, .. } => self.past_piece(&text, None, new),
             Event::Tool(tool) => {
                 let known = self.entries.iter_mut().rev().find_map(|e| match e {
                     Entry::Tool { tool: old, .. } if old.id == tool.id => Some(old),
@@ -178,11 +365,7 @@ impl Chat {
                     Some(old) => *old = tool,
                     None => {
                         self.settle();
-                        self.entries.push(Entry::Tool {
-                            tool,
-                            state: ToolState::Running,
-                            side: false,
-                        });
+                        self.use_tool(tool, false);
                     }
                 }
             }
@@ -200,6 +383,7 @@ impl Chat {
                 }
             }
             Event::Said {
+                thought,
                 text,
                 tools,
                 context,
@@ -207,6 +391,22 @@ impl Chat {
             } => {
                 if let Some(context) = context {
                     self.context = context;
+                }
+                if let Some(whole) = thought.filter(|_| !side) {
+                    let open = self.entries.iter_mut().rev();
+                    let mut open = open.filter_map(|e| match e {
+                        Entry::Thought { text, writing } if *writing => Some((text, writing)),
+                        _ => None,
+                    });
+                    if let Some((text, writing)) = open.next() {
+                        *text = whole;
+                        *writing = false;
+                    } else {
+                        self.entries.push(Entry::Thought {
+                            text: whole,
+                            writing: false,
+                        });
+                    }
                 }
                 if let Some(whole) = text.filter(|_| !side) {
                     // The whole of what came piece by piece.
@@ -227,11 +427,7 @@ impl Chat {
                     }
                 }
                 for tool in tools {
-                    self.entries.push(Entry::Tool {
-                        tool,
-                        state: ToolState::Running,
-                        side,
-                    });
+                    self.use_tool(tool, side);
                 }
             }
             Event::ToolResult {
@@ -241,17 +437,11 @@ impl Chat {
                 data,
                 diffs,
             } => {
-                if let Some((tool, state)) = self.tool_mut(&id) {
-                    let tool = tool.clone();
-                    let command = (tool.kind == Kind::Command).then(|| tool.id.clone());
-                    if error {
-                        *state = ToolState::Failed(text);
-                        return command.map(Effect::CommandEnded).into_iter().collect();
-                    }
-                    *state = ToolState::Done;
-                    return match command {
-                        Some(id) => vec![Effect::CommandEnded(id)],
-                        None => vec![Effect::ToolDone { tool, data, diffs }],
+                if let Some(tool) = self.tool_ended(&id, error, text, &data) {
+                    return match tool.kind {
+                        Kind::Command => vec![Effect::CommandEnded(id)],
+                        _ if error => Vec::new(),
+                        _ => vec![Effect::ToolDone { tool, data, diffs }],
                     };
                 }
             }
@@ -278,7 +468,7 @@ impl Chat {
                 self.settle();
                 self.cancel_asks(gone, None);
                 self.busy = false;
-                self.stopping = false;
+                let stopped = std::mem::take(&mut self.stopping);
                 if let Some(cost) = cost {
                     self.cost = cost;
                 }
@@ -305,7 +495,9 @@ impl Chat {
                         writing: false,
                     });
                 }
-                return vec![Effect::TurnEnded];
+                return vec![Effect::TurnEnded {
+                    failed: error && !stopped,
+                }];
             }
             Event::Refused(why) => self.entries.push(Entry::Error(why)),
             Event::Unknown(_) => {}
@@ -334,25 +526,56 @@ impl Chat {
     }
 
     /// A past conversation, as it was.
-    pub fn restore(&mut self, past: Vec<Past>) {
+    /// `data_dir`: where its pictures are written, to show them.
+    pub fn restore(&mut self, past: Vec<Past>, data_dir: &Path) {
         for piece in past {
             match piece {
-                Past::User(text) => self.entries.push(Entry::User(text)),
+                Past::User { text, pictures } => {
+                    let keep = |p| crate::pictures::keep(data_dir, p);
+                    self.entries.push(Entry::User(Message {
+                        text,
+                        pictures: pictures.iter().filter_map(keep).collect(),
+                    }));
+                }
                 Past::Claude(text) => self.entries.push(Entry::Answer {
                     text,
                     writing: false,
                 }),
-                Past::Tool(tool) => self.entries.push(Entry::Tool {
-                    tool,
-                    state: ToolState::Done,
-                    side: false,
+                Past::Thought(text) => self.entries.push(Entry::Thought {
+                    text,
+                    writing: false,
                 }),
-                Past::Failed(id) => {
-                    if let Some((_, state)) = self.tool_mut(&id) {
-                        *state = ToolState::Failed(String::new());
-                    }
+                Past::Tool(tool) => self.use_tool(tool, false),
+                Past::Result {
+                    id,
+                    error,
+                    text,
+                    data,
+                } => {
+                    self.tool_ended(&id, error, text, &data);
                 }
             }
+        }
+        // What was stopped ended too.
+        for entry in &mut self.entries {
+            if let Entry::Tool { state, .. } = entry {
+                if *state == ToolState::Running {
+                    *state = ToolState::Done;
+                }
+            }
+        }
+        self.forget_done();
+    }
+
+    /// A piece of what the user said in a conversation read back.
+    pub fn past_piece(&mut self, text: &str, picture: Option<PathBuf>, new: bool) {
+        if new || !matches!(self.entries.last(), Some(Entry::User(_))) {
+            self.settle();
+            self.entries.push(Entry::User(Message::default()));
+        }
+        if let Some(Entry::User(said)) = self.entries.last_mut() {
+            said.text.push_str(text);
+            said.pictures.extend(picture);
         }
     }
 
@@ -395,6 +618,7 @@ mod tests {
 
     fn said(text: Option<&str>, tools: Vec<ToolUse>) -> Event {
         Event::Said {
+            thought: None,
             text: text.map(String::from),
             tools,
             context: Some(10),
@@ -414,7 +638,7 @@ mod tests {
     #[test]
     fn an_answer_is_written_piece_by_piece_then_whole() {
         let mut chat = Chat::default();
-        chat.user("hi");
+        chat.user("hi".into());
         chat.apply(Event::Delta("Hel".into()), "gone");
         chat.apply(Event::Delta("lo".into()), "gone");
         chat.apply(said(Some("Hello!"), vec![tool("t")]), "gone");
@@ -438,7 +662,7 @@ mod tests {
         ));
         assert_eq!(
             chat.apply(done(false, "Hello!"), "gone"),
-            [Effect::TurnEnded]
+            [Effect::TurnEnded { failed: false }]
         );
         assert_eq!(chat.entries.len(), 3, "the result repeats nothing");
         assert!(!chat.busy);
@@ -448,7 +672,7 @@ mod tests {
     #[test]
     fn what_waits_is_cancelled_when_claude_goes() {
         let mut chat = Chat::default();
-        chat.user("go");
+        chat.user("go".into());
         chat.apply(said(None, vec![tool("t")]), "gone");
         let ask = Event::Ask(Box::new(Request {
             id: "r".into(),
@@ -470,10 +694,10 @@ mod tests {
     #[test]
     fn a_command_answers_with_its_result_only_and_errors_show() {
         let mut chat = Chat::default();
-        chat.user("/cost");
+        chat.user("/cost".into());
         chat.apply(done(false, "$0"), "gone");
         assert!(matches!(chat.entries.last(), Some(Entry::Answer { text, .. }) if text == "$0"));
-        chat.user("x");
+        chat.user("x".into());
         chat.apply(done(true, "Not logged in"), "gone");
         assert_eq!(
             chat.entries.last(),
@@ -481,7 +705,7 @@ mod tests {
         );
         // Said twice by Claude Code: once here, with the way out.
         let why = "Not logged in · Please run /login";
-        chat.user("y");
+        chat.user("y".into());
         chat.apply(said(Some(why), Vec::new()), "gone");
         chat.apply(done(true, why), "gone");
         let n = chat.entries.len();
@@ -494,7 +718,12 @@ mod tests {
         let mut chat = Chat::default();
         for (text, new) in [("Hel", true), ("lo", false), ("Again", true)] {
             let text = text.to_string();
-            chat.apply(Event::UserPiece { text, new }, "gone");
+            let piece = Event::UserPiece {
+                text,
+                picture: None,
+                new,
+            };
+            chat.apply(piece, "gone");
         }
         assert_eq!(chat.entries[0], Entry::User("Hello".into()));
         chat.apply(Event::Delta("a".into()), "gone");
@@ -517,6 +746,99 @@ mod tests {
         };
         chat.apply(usage, "gone");
         assert_eq!((chat.context, chat.total_cost()), (5, 1.0));
+    }
+
+    #[test]
+    fn what_is_to_do_is_kept_as_the_tools_change_it() {
+        let used =
+            |id: &str, name: &str, input: Value| crate::claude::protocol::tool(id, name, &input);
+        let mut chat = Chat::default();
+        let mut run = |name: &str, input: Value, data: Value| {
+            let tool = used(name, name, input);
+            chat.apply(
+                said(
+                    None,
+                    vec![ToolUse {
+                        id: "t".into(),
+                        ..tool
+                    }],
+                ),
+                "gone",
+            );
+            let result = Event::ToolResult {
+                id: "t".into(),
+                error: false,
+                text: String::new(),
+                data,
+                diffs: Vec::new(),
+            };
+            chat.apply(result, "gone");
+            let todos = chat.todos.iter().map(|t| (t.text.clone(), t.progress));
+            todos.collect::<Vec<_>>()
+        };
+        let made = |id: &str, text: &str| json!({"task": {"id": id, "subject": text}});
+        run("TaskCreate", json!({"subject": "A"}), made("1", "A"));
+        run("TaskCreate", json!({"subject": "B"}), made("2", "B"));
+        let todos = run(
+            "TaskUpdate",
+            json!({"taskId": "1", "status": "in_progress"}),
+            json!({}),
+        );
+        assert_eq!(
+            todos,
+            [("A".into(), Progress::Doing), ("B".into(), Progress::Todo)]
+        );
+        let todos = run(
+            "TaskUpdate",
+            json!({"taskId": "2", "status": "deleted"}),
+            json!({}),
+        );
+        assert_eq!(todos.len(), 1);
+        // As an older one does.
+        let whole = json!({"todos": [{"content": "C", "status": "completed"}]});
+        assert_eq!(
+            run("TodoWrite", whole, json!({})),
+            [("C".into(), Progress::Done)]
+        );
+        // All done: gone with what is asked next.
+        chat.user("next".into());
+        assert!(chat.todos.is_empty());
+    }
+
+    #[test]
+    fn what_it_thinks_is_apart_from_what_it_says() {
+        let mut chat = Chat::default();
+        chat.user("hi".into());
+        chat.apply(Event::Thinking("Let me ".into()), "gone");
+        chat.apply(Event::Thinking("see".into()), "gone");
+        chat.apply(Event::Delta("Yes".into()), "gone");
+        let thought = |text: &str| Entry::Thought {
+            text: text.into(),
+            writing: false,
+        };
+        assert_eq!(chat.entries[1], thought("Let me see"));
+        assert!(matches!(&chat.entries[2], Entry::Answer { text, writing: true } if text == "Yes"));
+        chat.apply(Event::Thinking("Hm".into()), "gone");
+        let whole = Event::Said {
+            thought: Some("Hm, well".into()),
+            text: None,
+            tools: Vec::new(),
+            context: None,
+            side: false,
+        };
+        chat.apply(whole, "gone");
+        assert_eq!(chat.entries[3], thought("Hm, well"));
+        assert_eq!(chat.entries.len(), 4);
+    }
+
+    #[test]
+    fn what_a_command_printed_is_kept_to_be_read() {
+        assert_eq!(
+            printed("\u{1b}[1;32mok\u{1b}[0m\r\n10%\r20%\n"),
+            "ok\n10%\n20%"
+        );
+        let long = printed(&"line\n".repeat(100_000));
+        assert!(long.chars().count() < OUTPUT + 10 && long.contains("\n…\n"));
     }
 
     #[test]

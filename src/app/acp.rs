@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::*;
 use crate::acp::link::{Link, Said};
 use crate::acp::protocol::{self, About, Failure, Setting, GONE};
+use crate::pictures::Picture;
 use crate::state::Replay;
 
 /// The longest an agent takes to connect or to open a conversation: some
@@ -321,18 +322,17 @@ impl Ctx {
         });
     }
 
-    pub(super) fn send_acp(&self, message: &str) {
+    pub(super) fn send_acp(&self, message: &Message, seen: Vec<(PathBuf, Picture)>) {
         let generation = {
             let mut state = self.lock();
             state.since = Some(SystemTime::now());
             state.held.clear();
-            state.chat.user(message);
-            state.draft.clear();
+            state.chat.user(message.clone());
             state.generation
         };
         self.draw();
         let ctx = self.clone();
-        let message = message.to_string();
+        let message = message.clone();
         std::thread::spawn(move || {
             let answer = ctx.open_session(generation).and_then(|(link, session)| {
                 {
@@ -342,7 +342,8 @@ impl Ctx {
                     }
                     state.acp.unused = false;
                 }
-                let prompt = json!([{"type": "text", "text": message}]);
+                let sees = link.about.get().is_some_and(|a| a.image);
+                let prompt = protocol::prompt(&message.text, &seen, sees);
                 let params = json!({"sessionId": session, "prompt": prompt});
                 link.request("session/prompt", params, None)
             });
@@ -394,7 +395,7 @@ impl Ctx {
     }
 
     /// Something asked of the agent failed; `message`: what was to be sent.
-    fn failed(&self, generation: u64, e: Failure, message: Option<String>) {
+    fn failed(&self, generation: u64, e: Failure, message: Option<Message>) {
         // It ended: said when that is heard.
         if e.code == GONE {
             return;
@@ -422,9 +423,8 @@ impl Ctx {
                 if matches!(state.chat.entries.last(), Some(Entry::User(_))) {
                     state.chat.entries.pop();
                 }
-                if state.draft.is_empty() {
-                    state.draft = message;
-                }
+                state.queue_back();
+                state.give_back(message);
             }
             state
                 .chat
@@ -597,6 +597,7 @@ impl Ctx {
                 ctx.failed(generation, e, None);
             }
             ctx.draw();
+            ctx.send_next();
         });
     }
 
@@ -686,6 +687,13 @@ impl Ctx {
             Said::Update { session, update } => {
                 let (generation, replay, events) = {
                     let mut state = self.lock();
+                    // Said as a conversation opens, before its name is known.
+                    if state.acp.number == number
+                        && update["sessionUpdate"] == "available_commands_update"
+                    {
+                        state.offers(None, Some(protocol::commands(&update)));
+                        return;
+                    }
                     if state.acp.number != number
                         || state.chat.session.as_deref() != Some(session.as_str())
                     {
@@ -705,6 +713,11 @@ impl Ctx {
                 if replay == Replay::Show {
                     let mut state = self.lock();
                     for event in events {
+                        if let Event::UserPiece { text, picture, new } = event {
+                            let kept = picture.and_then(|p| pictures::keep(&state.data_dir, &p));
+                            state.chat.past_piece(&text, kept, new);
+                            continue;
+                        }
                         // Nothing follows from the past.
                         let _ = state.chat.apply(event, "");
                     }
@@ -787,6 +800,7 @@ impl Ctx {
                     state.acp.reader = Default::default();
                     let busy = state.chat.busy;
                     state.chat.ended(&t!("ai.gone"), busy.then(|| why.clone()));
+                    state.queue_back();
                     // It could not even start: that is said.
                     (!busy && !connected).then_some(why)
                 };

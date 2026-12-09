@@ -8,8 +8,9 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::acp::agents::AcpAgent;
-use crate::claude::accounts::Account;
+use crate::claude::accounts::{Account, STANDARD};
 use crate::claude::protocol::Mode;
+use crate::pictures::Picture;
 
 /// Who the conversation is with: an account of Claude Code, or another agent.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,16 +24,31 @@ impl Agent {
     pub fn key(&self) -> String {
         match self {
             Agent::Claude(account) => account.name.clone(),
-            Agent::Acp(agent) => format!("acp:{}", agent.name),
+            Agent::Acp(agent) => format!("acp:{}", agent.id),
         }
     }
 
     /// How the list names it. No two are the same.
     pub fn label(&self) -> String {
         match self {
-            Agent::Claude(account) if account.standard => "Claude".into(),
+            Agent::Claude(account) if account.standard && account.name == STANDARD => {
+                "Claude".into()
+            }
             Agent::Claude(account) => format!("Claude · {}", account.name),
             Agent::Acp(agent) => agent.name.clone(),
+        }
+    }
+
+    /// Whether it is started the same way, as the same account.
+    pub fn same(&self, other: &Agent) -> bool {
+        match (self, other) {
+            (Agent::Claude(a), Agent::Claude(b)) => {
+                (&a.dir, a.program(), &a.env) == (&b.dir, b.program(), &b.env)
+            }
+            (Agent::Acp(a), Agent::Acp(b)) => {
+                (&a.id, &a.command, &a.env, &a.folder) == (&b.id, &b.command, &b.env, &b.folder)
+            }
+            _ => false,
         }
     }
 
@@ -115,6 +131,53 @@ pub struct Request {
     pub diffs: Vec<Diff>,
 }
 
+/// How far a thing to do is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Progress {
+    #[default]
+    Todo,
+    Doing,
+    Done,
+}
+
+impl Progress {
+    /// As Claude Code and the other agents say it.
+    pub fn read(status: &str) -> Progress {
+        match status {
+            "in_progress" => Progress::Doing,
+            "completed" => Progress::Done,
+            _ => Progress::Todo,
+        }
+    }
+}
+
+/// A thing to do, of the list the assistant keeps.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Todo {
+    pub id: String,
+    pub text: String,
+    pub progress: Progress,
+}
+
+/// A command of the assistant: `/name`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Slash {
+    pub name: String,
+    pub about: String,
+    /// What follows it.
+    pub hint: String,
+}
+
+/// A model Claude Code offers.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Model {
+    /// How it is asked for: an alias or an id.
+    pub value: String,
+    pub name: String,
+    /// The id it stands for.
+    pub id: String,
+}
+
 /// A window of the usage limits: how much is used (0 to 100) and when it
 /// starts again (seconds since 1970).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -138,19 +201,30 @@ pub enum Event {
     },
     /// The permission mode changed.
     ModeChanged(Mode),
+    /// What Claude Code offers here (none: as before).
+    Offers {
+        models: Option<Vec<Model>>,
+        commands: Option<Vec<Slash>>,
+    },
     /// A piece of the text being written.
     Delta(String),
+    /// A piece of what it thinks.
+    Thinking(String),
+    /// The whole of what is to do.
+    Todos(Vec<Todo>),
     /// The text being written is over: what comes next is another one.
     Settled,
     /// A piece of what the user said, in a conversation read back; `new`: it
     /// begins a message.
     UserPiece {
         text: String,
+        picture: Option<Picture>,
         new: bool,
     },
     /// A whole block of an answer: a text, or tools to use. `side`: of an
     /// agent Claude started.
     Said {
+        thought: Option<String>,
         text: Option<String>,
         tools: Vec<ToolUse>,
         /// The size of the conversation, in tokens.

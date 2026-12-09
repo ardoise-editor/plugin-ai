@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent::{Choice, Diff, Event, Kind, Request, Session, ToolUse};
+use crate::agent::{Choice, Diff, Event, Kind, Progress, Request, Session, Slash, Todo, ToolUse};
+use crate::pictures::Picture;
 
 pub const VERSION: u64 = 1;
 pub const AUTH_REQUIRED: i64 = -32000;
@@ -58,6 +59,8 @@ pub struct About {
     pub list: bool,
     pub close: bool,
     pub delete: bool,
+    /// It sees pictures.
+    pub image: bool,
     pub logins: Vec<Login>,
 }
 
@@ -80,6 +83,7 @@ impl About {
             list: session("list"),
             close: session("close"),
             delete: session("delete"),
+            image: can["promptCapabilities"]["image"] == true,
             logins: v["authMethods"]
                 .as_array()
                 .into_iter()
@@ -127,7 +131,7 @@ impl Setting {
 }
 
 /// Names each value; two of the same name are told apart by their value.
-fn named(values: Vec<(String, String)>) -> Vec<(String, String)> {
+pub fn named(values: Vec<(String, String)>) -> Vec<(String, String)> {
     let names: Vec<String> = values.iter().map(|(_, n)| n.clone()).collect();
     values
         .into_iter()
@@ -244,6 +248,51 @@ pub fn sessions(v: &Value) -> Vec<Session> {
         .collect()
 }
 
+/// What the user says. A picture is sent to an agent that sees them, and
+/// named to another one.
+pub fn prompt(text: &str, pictures: &[(PathBuf, Picture)], sees: bool) -> Value {
+    let mut blocks = Vec::new();
+    for (path, picture) in pictures {
+        blocks.push(if sees {
+            json!({"type": "image", "mimeType": picture.media, "data": picture.data})
+        } else {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            json!({"type": "resource_link", "uri": address(path), "name": name,
+                   "mimeType": picture.media})
+        });
+    }
+    if !text.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    Value::Array(blocks)
+}
+
+/// `file:///a%20b`.
+fn address(path: &Path) -> String {
+    let mut address = String::from("file://");
+    for b in path.display().to_string().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            address.push(b as char);
+        } else {
+            address.push_str(&format!("%{b:02X}"));
+        }
+    }
+    address
+}
+
+/// The commands an update says the agent has.
+pub fn commands(update: &Value) -> Vec<Slash> {
+    let said = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().to_string();
+    let commands = update["availableCommands"].as_array().into_iter().flatten();
+    commands
+        .map(|c| Slash {
+            name: said(c, "name").trim_start_matches('/').to_string(),
+            about: said(c, "description"),
+            hint: said(&c["input"], "hint"),
+        })
+        .collect()
+}
+
 /// The answer to a permission: the choice picked (none: cancelled).
 pub fn outcome(choice: Option<&str>) -> Value {
     match choice {
@@ -290,14 +339,46 @@ impl Reader {
                 }
                 events
             }
+            "agent_thought_chunk" => {
+                let mut events = Vec::new();
+                if self.another(v) {
+                    events.push(Event::Settled);
+                }
+                self.user = false;
+                if !text.is_empty() {
+                    events.push(Event::Thinking(text.to_string()));
+                }
+                events
+            }
             // What is said now is already shown: some repeat it.
-            "user_message_chunk" if past && !text.is_empty() => {
+            "user_message_chunk" if past => {
+                let content = &v["content"];
+                let picture = content["data"]
+                    .as_str()
+                    .filter(|_| content["type"] == "image")
+                    .map(|data| Picture {
+                        media: content["mimeType"].as_str().unwrap_or_default().into(),
+                        data: data.into(),
+                    });
+                if text.is_empty() && picture.is_none() {
+                    return Vec::new();
+                }
                 let new = self.another(v) || !self.user;
                 self.user = true;
                 vec![Event::UserPiece {
                     text: text.to_string(),
+                    picture,
                     new,
                 }]
+            }
+            "plan" => {
+                let entries = v["entries"].as_array().into_iter().flatten();
+                let todo = |(i, e): (usize, &Value)| Todo {
+                    id: i.to_string(),
+                    text: e["content"].as_str().unwrap_or_default().into(),
+                    progress: Progress::read(e["status"].as_str().unwrap_or_default()),
+                };
+                vec![Event::Todos(entries.enumerate().map(todo).collect())]
             }
             "tool_call" | "tool_call_update" => {
                 self.user = false;
@@ -539,7 +620,10 @@ mod tests {
             [Event::Settled, delta("c")]
         );
         assert!(read(&mut reader, piece("user_message_chunk", "3", "me")).is_empty());
-        assert!(read(&mut reader, piece("agent_thought_chunk", "4", "hm")).is_empty());
+        assert!(matches!(
+            &read(&mut reader, piece("agent_thought_chunk", "4", "hm"))[..],
+            [Event::Settled, Event::Thinking(said)] if said == "hm"
+        ));
         let past = |r: &mut Reader, id: &str| {
             let events = r.update(&piece("user_message_chunk", id, "x"), Path::new("/p"), true);
             matches!(events[..], [Event::UserPiece { new: true, .. }])
@@ -598,5 +682,49 @@ mod tests {
         assert_eq!(outcome(Some("once"))["outcome"]["optionId"], "once");
         assert_eq!(outcome(None)["outcome"]["outcome"], "cancelled");
         assert_eq!(initialize()["protocolVersion"], 1);
+    }
+
+    #[test]
+    fn the_plan_the_commands_and_the_pictures_are_put_in_our_words() {
+        let mut reader = Reader::default();
+        let plan = json!({"sessionUpdate": "plan", "entries": [
+            {"content": "A", "priority": "high", "status": "completed"},
+            {"content": "B", "priority": "low", "status": "in_progress"}]});
+        let events = read(&mut reader, plan);
+        let [Event::Todos(todos)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(
+            (todos[1].text.as_str(), todos[1].progress),
+            ("B", Progress::Doing)
+        );
+        let update = json!({"availableCommands": [
+            {"name": "/init", "description": "Begin", "input": {"hint": "where"}}, {"name": "x"}]});
+        let found = commands(&update);
+        assert_eq!(
+            (found[0].name.as_str(), found[0].hint.as_str()),
+            ("init", "where")
+        );
+        let picture = Picture {
+            media: "image/png".into(),
+            data: "aGk=".into(),
+        };
+        let seen = [(PathBuf::from("/a b/é.png"), picture.clone())];
+        let sent = prompt("See", &seen, true);
+        assert_eq!(
+            sent[0],
+            json!({"type": "image", "mimeType": "image/png", "data": "aGk="})
+        );
+        assert_eq!(sent[1]["text"], "See");
+        // It does not see them: it is told where it is.
+        assert_eq!(
+            prompt("", &seen, false)[0]["uri"],
+            "file:///a%20b/%C3%A9.png"
+        );
+        let past = json!({"sessionUpdate": "user_message_chunk", "content": sent[0]});
+        let events = reader.update(&past, Path::new("/p"), true);
+        assert!(
+            matches!(&events[..], [Event::UserPiece { picture: Some(p), .. }] if *p == picture)
+        );
     }
 }
